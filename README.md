@@ -27,6 +27,7 @@ Press Start, insert cards – copying starts immediately, several cards run in p
 | **Footage** | `02_Footage/01_Footage/<NN>_<Camera>[_<Title>]/` | `03_Audio/01_Interview/<NN>_Zoom[_<Title>]/` |
 | **B-Roll** | `02_Footage/02_B-Roll/<NN>_<Camera>[_<Title>]/` | `03_Audio/03_SFX/<NN>_Zoom[_<Title>]/` |
 
+- **Presets** (Settings → Presets): cameras and recorders per event type. Each camera has a name (used for folders and `FX3_` prefixes), type (video/audio), card label and *detect by* tokens – model names as the camera reports them (`FX3`, `ILCE-7SM3`) and/or extensions (`.mxf`). In Interview mode every camera of the active preset is one slot. The standard preset is FX3 + FX6 + Zoom F6.
 - **Numbers:** one number = one topic across Footage, B-Roll and audio. All cards of one run share the number; a new run gets the next free one. *Link to existing …* reuses a number. A second card of the same camera in one run becomes `FX3-B`.
 - **New project** creates a project folder from your template folder (Settings → *New project template*, copied as a whole) or from the built-in structure (`01_Projects`, `02_Footage/01_Footage`, `02_Footage/02_B-Roll`, `03_Audio/01_Interview`, `03_Audio/03_SFX`, `05_Proxies`, `06_Exports` …).
 - **Cards** strip shows what is connected and its state; **In project** lists what has already been copied, per number.

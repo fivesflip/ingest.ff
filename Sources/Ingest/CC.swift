@@ -41,31 +41,68 @@ enum CCProxy: String, CaseIterable, Identifiable {
     }
 }
 
-/// The three fixed slots in interview mode.
-enum CCKind: String, CaseIterable, Identifiable {
-    case audio, fx3, fx6
-    var id: String { rawValue }
+/// A camera or recorder of a preset. In interview mode every camera of the active preset is one slot.
+/// `match` lists comma-separated tokens: model names (compared with the detected camera, e.g. "FX3", "ILCE-7SM3")
+/// and file extensions (".mxf"). A model hit beats an extension hit.
+struct CCKind: Codable, Hashable, Identifiable {
+    var id = UUID().uuidString
+    var name: String          // used for folders and file prefixes: "FX3", "Zoom"
+    var audio = false
+    var media = ""            // shown in the UI: "CFexpress", "SD"
+    var match = ""
 
-    var label: String {
-        switch self {
-        case .audio: return "F6 · Zoom audio"
-        case .fx3: return "CFexpress · FX3"
-        case .fx6: return "CFexpress · FX6"
-        }
+    var label: String { media.isEmpty ? name : "\(media) · \(name)" }
+    var suffix: String { CCPlan.cleanTitle(name) }
+    var symbol: String { audio ? "waveform" : "video.fill" }
+    private var tokens: [String] {
+        match.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty }
     }
-    var suffix: String {
-        switch self {
-        case .audio: return "Zoom"
-        case .fx3: return "FX3"
-        case .fx6: return "FX6"
-        }
+    /// 2 = model name matches, 1 = extension matches, 0 = no match.
+    func score(model: String, ext: String) -> Int {
+        let m = model.lowercased(), e = "." + ext.lowercased()
+        if tokens.contains(where: { !$0.hasPrefix(".") && !m.isEmpty && (m == $0 || m.contains($0)) }) { return 2 }
+        return tokens.contains(e) ? 1 : 0
     }
-    var symbol: String {
-        switch self {
-        case .audio: return "waveform"
-        case .fx3: return "video.fill"
-        case .fx6: return "video"
+
+    static func == (a: CCKind, b: CCKind) -> Bool { a.id == b.id }
+    func hash(into h: inout Hasher) { h.combine(id) }
+
+    /// Cameras of the active preset.
+    static var allCases: [CCKind] { CCPresets.active.cams }
+    static var videoCases: [CCKind] { allCases.filter { !$0.audio } }
+}
+
+/// A set of cameras for one kind of event, e.g. "Interview (FX3 + FX6 + Zoom)" or "Wedding".
+struct CCPreset: Codable, Identifiable, Hashable {
+    var id = UUID().uuidString
+    var name: String
+    var cams: [CCKind]
+}
+
+/// Stored presets (UserDefaults, JSON). The first launch gets the standard preset.
+enum CCPresets {
+    static let key = "cc.presets"
+    static let activeKey = "cc.preset"
+
+    static let standard = CCPreset(id: "standard", name: "Interview · FX3 + FX6 + Zoom", cams: [
+        CCKind(id: "fx3", name: "FX3", media: "CFexpress", match: "FX3, .mp4"),
+        CCKind(id: "fx6", name: "FX6", media: "CFexpress", match: "FX6, .mxf"),
+        CCKind(id: "zoom", name: "Zoom", audio: true, media: "F6", match: "F6, Zoom, .wav"),
+    ])
+
+    static var all: [CCPreset] {
+        get {
+            guard let d = UserDefaults.standard.data(forKey: key),
+                  let p = try? JSONDecoder().decode([CCPreset].self, from: d), !p.isEmpty else { return [standard] }
+            return p
         }
+        set { UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: key) }
+    }
+
+    static var active: CCPreset {
+        let id = UserDefaults.standard.string(forKey: activeKey)
+        let a = all
+        return a.first { $0.id == id } ?? a[0]
     }
 }
 
@@ -123,10 +160,9 @@ enum CCPlan {
     /// Interview-Ziel je Platz.
     static func dest(_ kind: CCKind, project: URL, title: String) -> URL {
         let t = cleanTitle(title)
-        switch kind {
-        case .audio: return sub(audio(project), "Interview", fallback: "01_Interview").appendingPathComponent("\(t)_Zoom")
-        case .fx3, .fx6: return sub(footage(project), "Footage", fallback: "01_Footage").appendingPathComponent("\(t)_Cam")
-        }
+        return kind.audio
+            ? sub(audio(project), "Interview", fallback: "01_Interview").appendingPathComponent("\(t)_\(kind.suffix)")
+            : sub(footage(project), "Footage", fallback: "01_Footage").appendingPathComponent("\(t)_Cam")
     }
 
     /// B-Roll-Elternordner: Video → 02_Footage/02_B-Roll, Ton → 03_Audio/03_SFX.
@@ -201,9 +237,10 @@ enum CCPlan {
         return (Set(used).union(reserved).max() ?? 0) + 1
     }
 
-    /// Camera by file type (interview): the FX6 records XAVC as MXF, the FX3 as MP4.
-    static func camera(_ url: URL) -> CCKind {
-        url.pathExtension.lowercased() == "mxf" ? .fx6 : .fx3
+    /// Best-matching camera of the preset for a file (model name first, then extension); nil if none fits.
+    static func camera(_ f: MediaFile, in cams: [CCKind] = CCKind.videoCases) -> CCKind? {
+        let ext = f.url.pathExtension
+        return cams.map { ($0, $0.score(model: f.camera, ext: ext)) }.filter { $0.1 > 0 }.max { $0.1 < $1.1 }?.0
     }
 
     /// The F6 writes a stereo mix (…_TrL_R.WAV) and mono tracks (…_Tr1.WAV …) per take: mono goes into "Mono".
@@ -218,7 +255,7 @@ enum CCPlan {
         var files: [MediaFile] = []
         var proxies: [MediaFile] = []
         var camera = ""          // „FX3“, „FX6“, „Zoom“, „Fuji“ …
-        var camKind: CCKind = .fx3
+        var camKind: CCKind?     // matching camera of the active preset (nil = not in the preset)
         var signature = ""
         var bytes: Int64 { (files + proxies).reduce(0) { $0 + $1.size } }
     }
@@ -258,9 +295,14 @@ enum CCPlan {
         }
         s.files = files.sorted { $0.url.path < $1.url.path }
         if withProxies, !s.audio { s.proxies = proxyFiles(vol) }
-        s.camKind = s.files.contains { camera($0.url) == .fx6 } ? .fx6 : .fx3
         if s.audio {
-            s.camera = "Zoom"
+            let audioCams = CCKind.allCases.filter(\.audio)
+            s.camKind = audioCams.first { $0.score(model: vol.lastPathComponent, ext: "") == 2 } ?? audioCams.first
+            s.camera = s.camKind?.name ?? "Audio"
+        } else if let k = Dictionary(grouping: s.files.compactMap { camera($0) }, by: { $0 }).max(by: { $0.value.count < $1.value.count })?.key {
+            // most common preset camera on the card
+            s.camKind = k
+            s.camera = k.name
         } else {
             // most common camera on the card
             let counts = Dictionary(grouping: s.files.map { $0.camera.isEmpty ? "Cam" : $0.camera }, by: { $0 }).mapValues(\.count)
@@ -276,10 +318,14 @@ enum CCPlan {
     enum Assignment: Equatable { case slot(CCKind), duplicate(CCKind) }
 
     /// Interview: which slot does the card get? `taken` = slots currently copying.
+    /// Interview slot of a card: its preset camera, or an ad-hoc one named after the detected camera.
+    static func slotKind(_ s: CardScan) -> CCKind {
+        s.camKind ?? CCKind(id: "adhoc-" + s.camera, name: s.camera.isEmpty ? (s.audio ? "Audio" : "Cam") : s.camera, audio: s.audio)
+    }
+
     static func assign(_ s: CardScan, done: [CCKind: String], taken: Set<CCKind> = []) -> Assignment {
         if let k = done.first(where: { $0.value == s.signature })?.key { return .duplicate(k) }
-        let k: CCKind = s.audio ? .audio : s.camKind
-        return .slot(k)
+        return .slot(slotKind(s))
     }
 
     struct BrollTarget { var dir: URL; var number: Int; var allThere: Bool }
@@ -328,14 +374,18 @@ enum CCPlan {
     /// What goes where: mono tracks into "Mono", interview clips prefixed FX3_/FX6_, proxies into <folder>/Proxy.
     static func items(_ s: CardScan, mode: CCMode, base: URL, project: URL) -> [Item] {
         func name(_ u: URL) -> String {
-            mode == .interview && !s.audio ? "\(camera(u).suffix)_\(u.lastPathComponent)" : u.lastPathComponent
+            mode == .interview && !s.audio ? "\(slotKind(s).suffix)_\(u.lastPathComponent)" : u.lastPathComponent
+        }
+        func clipName(_ f: MediaFile) -> String {
+            guard mode == .interview, !s.audio, let k = camera(f) else { return name(f.url) }
+            return "\(k.suffix)_\(f.url.lastPathComponent)"
         }
         let proxyDir = base.appendingPathComponent(proxyFolder)
         return s.files.map { f in
-            Item(src: f, dir: s.audio && isMonoTrack(f.url) ? base.appendingPathComponent("Mono") : base, name: name(f.url))
+            Item(src: f, dir: s.audio && isMonoTrack(f.url) ? base.appendingPathComponent("Mono") : base, name: clipName(f))
         } + s.proxies.map { p in
             // Proxies are always MP4 – the prefix comes from the card's camera, not the file type.
-            Item(src: p, dir: proxyDir, name: mode == .interview ? "\(s.camKind.suffix)_\(p.url.lastPathComponent)" : p.url.lastPathComponent)
+            Item(src: p, dir: proxyDir, name: mode == .interview ? "\(slotKind(s).suffix)_\(p.url.lastPathComponent)" : p.url.lastPathComponent)
         }
     }
 
@@ -686,12 +736,12 @@ final class CCState: ObservableObject {
             ?? js.last { $0.phase == .done } ?? js.last
     }
     func slotDone(_ k: CCKind) -> Bool { jobs.contains { $0.kind == k && $0.phase == .done } }
-    var allDone: Bool { mode == .interview && CCKind.allCases.allSatisfy(slotDone) && !busy }
+    var allDone: Bool { mode == .interview && !CCKind.allCases.isEmpty && CCKind.allCases.allSatisfy(slotDone) && !busy }
     var doneCount: Int { mode == .interview ? CCKind.allCases.filter(slotDone).count : doneJobs.count }
     /// Next slot still missing a card (not done, not in progress) – cameras first,
     /// because both CFexpress cards go through the same reader one after another.
     var missingKind: CCKind? {
-        [CCKind.fx3, .fx6, .audio].first { k in !slotDone(k) && ![.copying, .waiting, .reading].contains(slot(k)?.phase) }
+        (CCKind.videoCases + CCKind.allCases.filter(\.audio)).first { k in !slotDone(k) && ![.copying, .waiting, .reading].contains(slot(k)?.phase) }
     }
 
     /// Show green when the next card can go in. Interview: only once the first CFexpress is done
@@ -699,7 +749,7 @@ final class CCState: ObservableObject {
     var swapReady: Bool {
         guard armed, doneCount > 0, !jobs.contains(where: { $0.phase == .reading || $0.phase == .waiting }) else { return false }
         guard mode == .interview else { return !busy }
-        return (slotDone(.fx3) || slotDone(.fx6)) && !allDone && missingKind != nil
+        return CCKind.videoCases.contains(where: slotDone) && !allDone && missingKind != nil
     }
 
     func destText(_ k: CCKind) -> String {
@@ -990,7 +1040,7 @@ final class CCState: ObservableObject {
         switch mode {
         case .interview:
             // Several cards of the same camera go into the same folder; files already there are skipped.
-            let k: CCKind = s.audio ? .audio : s.camKind
+            let k = CCPlan.slotKind(s)
             jobs[i].kind = k
             base = CCPlan.dest(k, project: project, title: cleanTitle)
         case .footage, .broll:
@@ -1042,8 +1092,8 @@ final class CCState: ObservableObject {
         }
         if allDone {
             armed = false
-            message = "All three cards are in."
-            notify("Done", "\(cleanTitle): Zoom audio, FX3 and FX6 copied.")
+            message = "All cards are in."
+            notify("Done", "\(cleanTitle): " + CCKind.allCases.map(\.name).joined(separator: ", ") + " copied.")
         } else {
             let next = mode == .interview ? missingKind.map { " – next: \($0.label)" } ?? "" : ""
             notify("\(name) done", "\(jobs[i].note)\(next)")
@@ -1088,9 +1138,9 @@ final class CCState: ObservableObject {
                        Connected(path: "/Volumes/Untitled", name: "Untitled", audio: false)]
         s.overview = mockOverview
         s.jobs = [
-            Job(volume: "F6_SD", volumePath: "/Volumes/F6_SD", kind: .audio, camera: "Zoom", dest: "03_Audio/01_Interview/Interview_Max_Zoom",
+            Job(volume: "F6_SD", volumePath: "/Volumes/F6_SD", kind: CCPresets.standard.cams[2], camera: "Zoom", dest: "03_Audio/01_Interview/Interview_Max_Zoom",
                 count: 14, bytes: 3_400_000_000, progress: 0.71, speed: "2.4 GB of 3.4 GB · 92 MB/s · 11 s left", phase: .copying),
-            Job(volume: "Untitled", volumePath: "/Volumes/Untitled", kind: .fx3, camera: "FX3", dest: "02_Footage/01_Footage/Interview_Max_Cam",
+            Job(volume: "Untitled", volumePath: "/Volumes/Untitled", kind: CCPresets.standard.cams[0], camera: "FX3", dest: "02_Footage/01_Footage/Interview_Max_Cam",
                 count: 9, bytes: 88_000_000_000, progress: 0.42, speed: "37 GB of 88 GB · 812 MB/s · 1 min left", phase: .copying),
         ]
         s.armed = true
@@ -1105,7 +1155,7 @@ final class CCState: ObservableObject {
         s.connected = []
         if CommandLine.arguments.contains("dup") {
             s.connected = [Connected(path: "/Volumes/FX6_B", name: "FX6_B", audio: false)]
-            s.jobs.append(Job(volume: "FX6_B", volumePath: "/Volumes/FX6_B", kind: .fx6, camera: "FX6", dest: "02_Footage/01_Footage/Interview_Max_Cam",
+            s.jobs.append(Job(volume: "FX6_B", volumePath: "/Volumes/FX6_B", kind: CCPresets.standard.cams[1], camera: "FX6", dest: "02_Footage/01_Footage/Interview_Max_Cam",
                               count: 12, bytes: 96_000_000_000, phase: .waiting, dupCount: 7, dupWhere: "02_Footage/02_B-Roll/02_FX6_Stadium"))
         }
         return s
@@ -1141,6 +1191,10 @@ struct CCView: View {
     @AppStorage(ProxyRender.folderKey) private var proxyFolder = "Proxy"
     @State private var editFolder = false
     @State private var newProject = false
+    /// Re-render when presets change in Settings.
+    @AppStorage(CCPresets.activeKey) private var presetID = CCPresets.standard.id
+    @AppStorage(CCPresets.key) private var presetsData = Data()
+    private var presetsJSON: String { String(decoding: presetsData, as: UTF8.self) }
 
     var body: some View {
         VStack(spacing: 12) {
@@ -1210,6 +1264,10 @@ struct CCView: View {
                     .disabled(c.armed || c.busy)
                 }
                 GridRow {
+                    label("PRESET")
+                    presetMenu
+                }
+                GridRow {
                     label("TITLE")
                     InsetField(label: c.mode == .interview ? "e.g. Interview Max" : "optional, e.g. Stadium", text: $c.title)
                         .disabled(c.armed)
@@ -1224,6 +1282,31 @@ struct CCView: View {
         }
         .plate(18)
         .sheet(isPresented: $newProject) { NewProjectSheet().environmentObject(c) }
+    }
+
+    /// Event preset: which cameras/recorders exist (interview slots, folder and file names).
+    private var presetMenu: some View {
+        let active = CCPresets.active
+        return HStack(spacing: 10) {
+            Menu {
+                ForEach(CCPresets.all) { p in
+                    Button { presetID = p.id } label: {
+                        if p.id == active.id { Label(p.name, systemImage: "checkmark") } else { Text(p.name) }
+                    }
+                }
+                Divider()
+                SettingsLink { Text("Edit presets & cameras …") }
+            } label: {
+                Text(active.name)
+            }
+            .menuStyle(.borderlessButton).fixedSize()
+            .buttonStyle(KeyButtonStyle(compact: true))
+            Text(active.cams.map(\.name).joined(separator: " · "))
+                .font(Theme.mono(10)).foregroundStyle(Theme.muted).lineLimit(1)
+            Spacer()
+        }
+        .disabled(c.armed || c.busy)
+        .id(presetsJSON + presetID)
     }
 
     /// All switches in one menu so the page stays calm.
@@ -1533,7 +1616,7 @@ struct CCOverall: View {
         if c.mode == .interview {
             return CCKind.allCases.map { k in
                 let j = c.slot(k)
-                return Seg(id: k.rawValue, label: k.suffix, phase: j?.phase, progress: j?.progress ?? 0, next: c.missingKind == k)
+                return Seg(id: k.id, label: k.suffix, phase: j?.phase, progress: j?.progress ?? 0, next: c.missingKind == k)
             }
         }
         // Footage/B-Roll: the latest cards plus an empty field for the next one
