@@ -4,6 +4,7 @@ struct ContentView: View {
     @EnvironmentObject var s: AppState
     @Environment(\.openWindow) private var openWindow
     @State private var confirmClear = false
+    @State private var feedback = false
     @AppStorage(AppState.renderKey) private var renderProxies = false
     @AppStorage(ProxyRender.folderKey) private var proxyFolder = "Proxy"
     @State var page: Page = Page(rawValue: UserDefaults.standard.string(forKey: Page.startKey) ?? "") ?? .ingest
@@ -88,6 +89,9 @@ struct ContentView: View {
             }
             .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
             Spacer()
+            Button { feedback = true } label: { Image(systemName: "bubble.left") }
+                .buttonStyle(.plain).foregroundStyle(Theme.muted).help("Send feedback")
+                .sheet(isPresented: $feedback) { FeedbackSheet() }
             HStack(spacing: 6) {
                 if s.indexing { ProgressView().controlSize(.mini) }
                 Text(s.indexStatus).font(Theme.mono(11))
@@ -340,6 +344,7 @@ struct MenuContent: View {
         Divider()
         Button("Open Window") { NSApp.activate(ignoringOtherApps: true); openWindow(id: "main") }
         SettingsLink { Text("Settings …") }.keyboardShortcut(",")
+        Button("Send Feedback …") { Feedback.open(kind: "Feedback", text: "") }
         Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
 }
