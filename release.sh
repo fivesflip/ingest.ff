@@ -14,7 +14,7 @@ rm -f "$ZIP"
 ditto -c -k --sequesterRsrc --keepParent build/ingest.ff.app "$ZIP"
 git commit -qam "Version $VERSION"
 git tag "v$VERSION"
-git push -q --follow-tags
+git push -q && git push -q origin "v$VERSION"
 gh release create "v$VERSION" "$ZIP" --title "ingest.ff $VERSION" --notes "$NOTES
 
 **Install:** unzip, move \`ingest.ff.app\` to Applications, first launch right-click → Open (not notarized). Installed apps from 0.7 on update themselves."
