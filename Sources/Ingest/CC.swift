@@ -404,6 +404,41 @@ enum CCPlan {
     struct Item { let src: MediaFile; let dir: URL; let name: String }
 
     /// What goes where: mono tracks into "Mono", interview clips prefixed FX3_/FX6_, proxies into <folder>/Proxy.
+    /// Interview: the biggest file of a card is the full interview, everything else is B-roll.
+    /// Audio cards are split per take (stereo mix + its mono tracks): the biggest take is the interview.
+    /// A card with a single clip/take is all interview.
+    static func splitInterview(_ s: CardScan) -> (main: [MediaFile], rest: [MediaFile]) {
+        guard !s.files.isEmpty else { return ([], []) }
+        if s.audio {
+            func take(_ f: MediaFile) -> String {
+                f.url.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "_Tr(L_R|\\d+|[A-Z]?)$", with: "", options: [.regularExpression, .caseInsensitive])
+            }
+            let takes = Dictionary(grouping: s.files, by: take)
+            guard let big = takes.max(by: { $0.value.reduce(0) { $0 + $1.size } < $1.value.reduce(0) { $0 + $1.size } })?.key else { return (s.files, []) }
+            return (s.files.filter { take($0) == big }, s.files.filter { take($0) != big })
+        }
+        let clips = s.files.filter { videoExt.contains($0.url.pathExtension.lowercased()) }
+        guard let big = clips.max(by: { $0.size < $1.size }) else { return (s.files, []) }
+        return ([big], s.files.filter { $0.url != big.url })
+    }
+
+    /// A scan restricted to some files (for the B-roll part of an interview card).
+    static func subset(_ s: CardScan, _ files: [MediaFile]) -> CardScan {
+        var r = s
+        r.files = files
+        let stems = Set(files.map { $0.url.deletingPathExtension().lastPathComponent.uppercased() })
+        r.proxies = s.proxies.filter { p in let st = p.url.deletingPathExtension().lastPathComponent.uppercased(); return stems.contains { st.hasPrefix($0) } }
+        return r
+    }
+
+    /// Interview: main files go to `base` (prefixed FX3_/FX6_), the rest to `restBase` (B-roll, unprefixed).
+    static func items(_ s: CardScan, mode: CCMode, base: URL, restBase: URL?, project: URL) -> [Item] {
+        guard mode == .interview, let restBase else { return items(s, mode: mode, base: base, project: project) }
+        let (main, rest) = splitInterview(s)
+        return items(subset(s, main), mode: .interview, base: base, project: project)
+             + items(subset(s, rest), mode: .broll, base: restBase, project: project)
+    }
+
     static func items(_ s: CardScan, mode: CCMode, base: URL, project: URL) -> [Item] {
         func name(_ u: URL) -> String {
             mode == .interview && !s.audio ? "\(slotKind(s).suffix)_\(u.lastPathComponent)" : u.lastPathComponent
@@ -423,8 +458,8 @@ enum CCPlan {
 
     /// Proxy-Ziel eines kopierten Clips (nur Video, keine Fotos/Ton, keine Kamera-Proxys).
     static func proxyTarget(_ it: Item, dst: URL, base: URL, project: URL) -> URL? {
-        guard videoExt.contains(dst.pathExtension.lowercased()), it.dir == base else { return nil }
-        return ProxyRender.target(for: dst, in: base.appendingPathComponent(proxyFolder))
+        guard videoExt.contains(dst.pathExtension.lowercased()), it.dir.lastPathComponent != proxyFolder else { return nil }
+        return ProxyRender.target(for: dst, in: it.dir.appendingPathComponent(proxyFolder))
     }
 
     /// Which camera is this card? Looks at a few clips only (fast), matched against the active preset.
@@ -532,17 +567,18 @@ enum CCPlan {
     }
 
     /// Clips of this card that already exist elsewhere in the project (02_Footage, 03_Audio) – except in the target folder.
-    static func duplicates(_ s: CardScan, project: URL, base: URL) -> [Duplicate] {
+    static func duplicates(_ s: CardScan, project: URL, base: URL, also other: URL? = nil) -> [Duplicate] {
         let want = Dictionary(s.files.map { (dupKey($0.url.lastPathComponent, $0.size), $0) }, uniquingKeysWith: { a, _ in a })
         let fm = FileManager.default
         var found: [Duplicate] = []
         var seen: Set<String> = []
-        let basePath = base.standardizedFileURL.path + "/"
+        let bases = [base, other].compactMap { $0?.standardizedFileURL.path }.map { $0 + "/" }
         for root in [footage(project), audio(project)] {
             guard let e = fm.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
                                         options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
             for case let u as URL in e {
-                if u.standardizedFileURL.path.hasPrefix(basePath) { continue }
+                let up = u.standardizedFileURL.path
+                if bases.contains(where: { up.hasPrefix($0) }) { continue }
                 guard let v = try? u.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), v.isRegularFile == true,
                       let sz = v.fileSize else { continue }
                 let k = dupKey(u.lastPathComponent, Int64(sz))
@@ -613,12 +649,20 @@ enum CCPlan {
             let vol = URL(fileURLWithPath: path)
             let s = scan(vol, mode: mode, proxies: withProxies)
             let base: URL
+            var restBase: URL?
             switch mode {
             case .interview:
                 switch assign(s, done: done) {
                 case .duplicate(let k), .slot(let k):
                     base = dest(k, project: project, title: title)
                     done[k] = s.signature
+                }
+                let extra = splitInterview(s).rest
+                if !extra.isEmpty {
+                    let t = brollTarget(subset(s, extra), mode: .broll, project: project, title: title, reserved: [], link: session, taken: taken)
+                    session = session ?? t.number
+                    taken.insert(t.dir.path)
+                    restBase = t.dir
                 }
             case .footage, .broll:
                 let t = brollTarget(s, mode: mode, project: project, title: title, reserved: [], link: session, taken: taken)
@@ -627,9 +671,9 @@ enum CCPlan {
                 taken.insert(t.dir.path)
                 base = t.dir
             }
-            var list = items(s, mode: mode, base: base, project: project)
+            var list = items(s, mode: mode, base: base, restBase: restBase, project: project)
             if args.contains("--anti-dup") {
-                let d = duplicates(s, project: project, base: base)
+                let d = duplicates(s, project: project, base: base, also: restBase)
                 if !d.isEmpty {
                     print("  ⚠︎ \(d.count) clips already exist elsewhere, e.g. \(d[0].existing.path)")
                     if args.contains("--only-new") { list = withoutDuplicates(list, d) }
@@ -639,7 +683,7 @@ enum CCPlan {
             let r = copy(list, flag: CancelFlag(), progress: { _ in }) { it, dst in
                 if render, let t = proxyTarget(it, dst: dst, base: base, project: project) { todo.append((dst, t)) }
             }
-            print("\(vol.lastPathComponent) [\(s.camera)] → \(base.lastPathComponent): \(r.ok) copied, \(r.skipped) already there, \(r.failed.count) failed")
+            print("\(vol.lastPathComponent) [\(s.camera)] → \(base.lastPathComponent)" + (restBase.map { " + B-roll " + $0.lastPathComponent } ?? "") + ": \(r.ok) copied, \(r.skipped) already there, \(r.failed.count) failed")
             for (src, t) in todo {
                 let ok = ProxyRender.render(src, to: t, flag: CancelFlag())
                 print("  Proxy \(t.lastPathComponent): \(ok ? "ok" : "FAILED")")
@@ -664,6 +708,7 @@ final class CCState: ObservableObject {
         var kind: CCKind?          // interview slot
         var camera = ""
         var dest = ""              // relative to the project
+        var restDest = ""          // interview: B-roll part of the card (relative), empty if none
         var count = 0
         var bytes: Int64 = 0
         var progress = 0.0
@@ -1000,10 +1045,10 @@ final class CCState: ObservableObject {
             let scan = CCPlan.scan(vol, mode: mode, proxies: proxies)
             guard let self else { return }
             // Pick the destination on the main actor so parallel cards never collide.
-            guard let base = await self.claim(id, scan: scan, project: proj) else { return }
-            var items = CCPlan.items(scan, mode: mode, base: base, project: proj)
+            guard let (base, restBase) = await self.claim(id, scan: scan, project: proj) else { return }
+            var items = CCPlan.items(scan, mode: mode, base: base, restBase: restBase, project: proj)
             if antiDup {
-                let dupes = CCPlan.duplicates(scan, project: proj, base: base)
+                let dupes = CCPlan.duplicates(scan, project: proj, base: base, also: restBase)
                 if !dupes.isEmpty {
                     switch await self.askDuplicates(id, dupes, project: proj) {
                     case .all: break
@@ -1017,7 +1062,7 @@ final class CCState: ObservableObject {
             let begin = Date()
             var sent: Int64 = 0, lastUI = Date.distantPast
             if render {
-                let n = items.filter { CCPlan.videoExt.contains($0.src.url.pathExtension.lowercased()) && $0.dir == base }.count
+                let n = items.filter { CCPlan.videoExt.contains($0.src.url.pathExtension.lowercased()) && $0.dir.lastPathComponent != CCPlan.proxyFolder }.count
                 await self.setProxyTotal(id, n)
             }
             let r = CCPlan.copy(items, flag: flag, progress: { n in
@@ -1107,7 +1152,7 @@ final class CCState: ObservableObject {
 
     /// Picks slot/folder, or drops a card that holds no media.
     /// Nothing is ever dropped as "duplicate" here: with Anti-duplicate on, the user decides; with it off, it is copied.
-    private func claim(_ id: UUID, scan s: CCPlan.CardScan, project: URL) -> URL? {
+    private func claim(_ id: UUID, scan s: CCPlan.CardScan, project: URL) -> (URL, URL?)? {
         guard let i = index(id) else { return nil }
         CCPlan.invalidateCache()   // decide on fresh folder listings
         jobs[i].camera = s.camera
@@ -1122,14 +1167,26 @@ final class CCState: ObservableObject {
             return nil
         }
         let base: URL
+        var restBase: URL?
+        let taken = Set(jobs.filter { $0.id != id }.flatMap { [$0.dest, $0.restDest] }.filter { !$0.isEmpty }
+            .map { project.appendingPathComponent($0).path })
         switch mode {
         case .interview:
-            // Several cards of the same camera go into the same folder; files already there are skipped.
+            // Biggest file = the interview → <Title>_Cam / <Title>_Zoom. Everything else on the card is B-roll
+            // with this run's number. Several cards of the same camera share the interview folder.
             let k = CCPlan.slotKind(s)
             jobs[i].kind = k
             base = CCPlan.dest(k, project: project, title: cleanTitle)
+            let extra = CCPlan.splitInterview(s).rest
+            if !extra.isEmpty {
+                let t = CCPlan.brollTarget(CCPlan.subset(s, extra), mode: .broll, project: project, title: cleanTitle,
+                                           reserved: reservedNumbers, link: linkNumber ?? sessionNumber, taken: taken)
+                if sessionNumber == nil { sessionNumber = t.number }
+                jobs[i].number = t.number
+                restBase = t.dir
+                jobs[i].restDest = rel(t.dir, project)
+            }
         case .footage, .broll:
-            let taken = Set(jobs.filter { $0.id != id && !$0.dest.isEmpty }.map { project.appendingPathComponent($0.dest).path })
             var t = CCPlan.brollTarget(s, mode: mode, project: project, title: cleanTitle, reserved: reservedNumbers,
                                        link: linkNumber ?? sessionNumber, taken: taken)
             if t.allThere {
@@ -1143,7 +1200,7 @@ final class CCState: ObservableObject {
         }
         jobs[i].dest = rel(base, project)
         jobs[i].phase = .copying
-        return base
+        return (base, restBase)
     }
 
     private func showProgress(_ id: UUID, _ done: Int64, _ total: Int64, _ start: Date) {
@@ -1359,7 +1416,7 @@ struct CCView: View {
                     InsetField(label: c.mode == .interview ? "e.g. Interview Max" : "optional, e.g. Stadium", text: $c.title)
                         .disabled(c.armed)
                 }
-                if c.mode.numbered {
+                do {   // numbers: Footage/B-Roll folders, and the B-roll part of interview cards
                     GridRow {
                         label("NUMBER")
                         numberRow
@@ -1589,6 +1646,13 @@ struct CCView: View {
                     Text(dest)
                 }
                 .font(Theme.mono(11)).lineLimit(1).truncationMode(.head)
+                if let j = job, !j.restDest.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "film.stack").font(.system(size: 10, weight: .semibold, design: .rounded))
+                        Text("rest as B-roll → " + j.restDest)
+                    }
+                    .font(Theme.mono(11)).foregroundStyle(Theme.muted).lineLimit(1).truncationMode(.head)
+                }
                 if let j = job, j.phase == .waiting {
                     Text("Waiting for your decision above").font(Theme.ui(12, .semibold))
                 } else if let j = job, j.phase == .copying {

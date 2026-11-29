@@ -23,7 +23,7 @@ Press Start, insert cards – copying starts immediately, several cards run in p
 
 | Mode | Video | Audio (Zoom F6 etc.) |
 |---|---|---|
-| **Interview** | `02_Footage/01_Footage/<Title>_Cam/` – clips prefixed `FX3_` / `FX6_` | `03_Audio/01_Interview/<Title>_Zoom/`, mono tracks in `Mono/` |
+| **Interview** | biggest clip of each card → `02_Footage/01_Footage/<Title>_Cam/` (prefixed `FX3_` / `FX6_`); the other clips → `02_Footage/02_B-Roll/<NN>_<Camera>_<Title>/` | biggest take → `03_Audio/01_Interview/<Title>_Zoom/` (mono tracks in `Mono/`); other takes → `03_Audio/03_SFX/<NN>_Zoom_<Title>/` |
 | **Footage** | `02_Footage/01_Footage/<NN>_<Camera>[_<Title>]/` | `03_Audio/01_Interview/<NN>_Zoom[_<Title>]/` |
 | **B-Roll** | `02_Footage/02_B-Roll/<NN>_<Camera>[_<Title>]/` | `03_Audio/03_SFX/<NN>_Zoom[_<Title>]/` |
 
