@@ -73,7 +73,7 @@ struct ContentView: View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             LED(color: ledColor).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
             Text("ingest").font(Theme.ui(22, .bold))
-            Text("v0.5").font(Theme.mono(10)).foregroundStyle(Theme.muted)
+            Text("v0.6").font(Theme.mono(10)).foregroundStyle(Theme.muted)
             Spacer()
             HStack(spacing: 6) {
                 Button("Ingest") { page = .ingest }
