@@ -1702,7 +1702,7 @@ struct CCView: View {
     }
 }
 
-/// Overall progress. Each finished card turns its bar green; when the next card can go in, the panel gets a green outline
+/// Overall progress. Each finished card turns its own bar green; the panel itself stays neutral
 /// until the new card is inserted – then copying starts at once.
 struct CCOverall: View {
     @EnvironmentObject var c: CCState
@@ -1753,7 +1753,7 @@ struct CCOverall: View {
         .foregroundStyle(Theme.ink)
         .padding(14)
         .background(panelShape.fill(Theme.plate))
-        .overlay(panelShape.strokeBorder(ready ? Self.go : Theme.plateEdge, lineWidth: ready ? 2 : 1))
+        .overlay(panelShape.strokeBorder(Theme.plateEdge, lineWidth: 1))
         .animation(.easeInOut(duration: 0.3), value: ready)
     }
 
