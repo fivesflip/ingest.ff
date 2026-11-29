@@ -311,6 +311,46 @@ enum CCPlan {
         return ProxyRender.target(for: dst, in: base.appendingPathComponent(proxyFolder))
     }
 
+    // MARK: New project
+
+    /// Folder used as template for new projects (copied as a whole). Unset → built-in folder structure.
+    static let templateKey = "cc.templateFolder"
+    static var templateFolder: URL? {
+        guard let p = UserDefaults.standard.string(forKey: templateKey), !p.isEmpty else { return nil }
+        return URL(fileURLWithPath: p)
+    }
+
+    /// Built-in structure (same layout the CC page writes into).
+    static let defaultTemplate = [
+        "01_Projects/After_Effects", "01_Projects/Davinci_Resolve", "01_Projects/Premiere Pro",
+        "02_Footage/01_Footage", "02_Footage/02_B-Roll", "02_Footage/Ingame Footage", "02_Footage/Pre-Renders",
+        "03_Audio/01_Interview", "03_Audio/02_Voiceovers", "03_Audio/03_SFX", "03_Audio/Music",
+        "04_Graphics/After_Effects", "04_Graphics/Illustrator", "04_Graphics/PNGs", "04_Graphics/Photoshop",
+        "05_Proxies", "06_Exports/01_Final", "06_Exports/02_Draft",
+    ]
+
+    /// Creates `<parent>/<name>` from the template folder (or the built-in structure). Never overwrites.
+    static func createProject(named raw: String, in parent: URL) throws -> URL {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+        guard !name.isEmpty, !name.hasPrefix(".") else { throw CocoaError(.fileWriteInvalidFileName) }
+        let dst = parent.appendingPathComponent(name)
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: dst.path) else { throw CocoaError(.fileWriteFileExists) }
+        if let t = templateFolder, fm.fileExists(atPath: t.path) {
+            try fm.copyItem(at: t, to: dst)
+            // drop Finder clutter the template may carry
+            if let e = fm.enumerator(at: dst, includingPropertiesForKeys: nil) {
+                for case let u as URL in e where u.lastPathComponent == ".DS_Store" { try? fm.removeItem(at: u) }
+            }
+        } else {
+            for rel in defaultTemplate {
+                try fm.createDirectory(at: dst.appendingPathComponent(rel), withIntermediateDirectories: true)
+            }
+        }
+        return dst
+    }
+
     // MARK: Overview
 
     /// What is already in the project, grouped by folder number (numbered folders first, then the rest).
@@ -571,10 +611,17 @@ final class CCState: ObservableObject {
             DispatchQueue.main.async { self.armed = true }
         }
         let nc = NSWorkspace.shared.notificationCenter
-        for n in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
-            nc.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.volumesChanged() }
+        for n in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification,
+                  NSWorkspace.willUnmountNotification] {
+            nc.addObserver(forName: n, object: nil, queue: .main) { [weak self] note in
+                let gone = n == NSWorkspace.didMountNotification ? nil
+                    : (note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL)?.path
+                Task { @MainActor in self?.volumesChanged(gone: gone) }
             }
+        }
+        // Pulled cards don't always show up in the notifications right away – check every 2 s as well.
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.pollVolumes() }
         }
         connected = cardVolumes().map(Self.describe)
         refreshOverview()
@@ -672,6 +719,22 @@ final class CCState: ObservableObject {
         }
     }
 
+    /// Creates a project from the template and makes it the current project.
+    func createProject(named name: String, in parent: URL) -> String? {
+        do {
+            let u = try CCPlan.createProject(named: name, in: parent)
+            project = u.path
+            CCPlan.projectsRoot = parent
+            return nil
+        } catch CocoaError.fileWriteFileExists {
+            return "A folder with that name already exists."
+        } catch CocoaError.fileWriteInvalidFileName {
+            return "Please enter a name."
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     func reveal() {
         if let p = projectURL { NSWorkspace.shared.activateFileViewerSelecting([p]) }
     }
@@ -721,8 +784,14 @@ final class CCState: ObservableObject {
         Connected(path: u.path, name: u.lastPathComponent, audio: CardScanner.isAudioCard(u))
     }
 
-    private func volumesChanged() {
-        let vols = cardVolumes()
+    private func pollVolumes() {
+        let now = cardVolumes().map(\.path)
+        if now != connected.map(\.path) { volumesChanged() }
+    }
+
+    private func volumesChanged(gone: String? = nil) {
+        // A volume that is (being) unmounted can still be listed for a moment – leave it out explicitly.
+        let vols = cardVolumes().filter { $0.path != gone && FileManager.default.fileExists(atPath: $0.path) }
         connected = vols.map(Self.describe)
         let mounted = Set(vols.map(\.path))
         seen.formIntersection(mounted)
@@ -1037,6 +1106,7 @@ struct CCView: View {
     @EnvironmentObject var c: CCState
     @AppStorage(ProxyRender.folderKey) private var proxyFolder = "Proxy"
     @State private var editFolder = false
+    @State private var newProject = false
 
     var body: some View {
         VStack(spacing: 12) {
@@ -1070,38 +1140,56 @@ struct CCView: View {
     // MARK: Setup
 
     private var setup: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
                 Button { c.chooseProject() } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "folder.fill").font(.system(size: 15, weight: .semibold, design: .rounded))
-                        VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "folder.fill").font(.system(size: 16, weight: .semibold, design: .rounded))
+                        VStack(alignment: .leading, spacing: 2) {
                             Text("PROJECT").font(Theme.mono(9, .semibold)).opacity(0.6)
                             Text(c.projectURL?.lastPathComponent ?? "Choose project folder …")
                                 .font(Theme.ui(14, .semibold)).lineLimit(1).truncationMode(.middle)
                         }
+                        Spacer(minLength: 8)
                         Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold))
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(KeyButtonStyle(kind: c.projectURL == nil ? .accent : .plain))
                 .disabled(c.busy)
-                Button("Show in Finder") { c.reveal() }.buttonStyle(KeyButtonStyle(compact: true)).disabled(c.projectURL == nil)
-                Spacer()
+                Button { c.reveal() } label: { Label("Show in Finder", systemImage: "arrow.up.forward.app") }
+                    .buttonStyle(KeyButtonStyle()).disabled(c.projectURL == nil)
+                Button { newProject = true } label: { Label("New project", systemImage: "plus") }
+                    .buttonStyle(KeyButtonStyle()).disabled(c.busy)
                 optionsMenu
             }
-            HStack(spacing: 8) {
-                label("MODE")
-                ForEach(CCMode.allCases) { m in
-                    Button(m.label) { c.mode = m }
-                        .buttonStyle(KeyButtonStyle(kind: c.mode == m ? .accent : .plain, compact: true))
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
+                GridRow {
+                    label("MODE")
+                    HStack(spacing: 10) {
+                        ForEach(CCMode.allCases) { m in
+                            Button(m.label) { c.mode = m }
+                                .buttonStyle(KeyButtonStyle(kind: c.mode == m ? .accent : .plain, compact: true))
+                        }
+                        Spacer()
+                    }
+                    .disabled(c.armed || c.busy)
                 }
-                .disabled(c.armed || c.busy)
-                InsetField(label: c.mode == .interview ? "Title, e.g. Interview Max" : "Title (optional), e.g. Stadium", text: $c.title)
-                    .disabled(c.armed)
+                GridRow {
+                    label("TITLE")
+                    InsetField(label: c.mode == .interview ? "e.g. Interview Max" : "optional, e.g. Stadium", text: $c.title)
+                        .disabled(c.armed)
+                }
+                if c.mode.numbered {
+                    GridRow {
+                        label("NUMBER")
+                        numberRow
+                    }
+                }
             }
-            if c.mode.numbered { numberRow }
         }
-        .plate(14)
+        .plate(18)
+        .sheet(isPresented: $newProject) { NewProjectSheet().environmentObject(c) }
     }
 
     /// All switches in one menu so the page stays calm.
@@ -1125,7 +1213,7 @@ struct CCView: View {
             }
         }
         .menuStyle(.borderlessButton).fixedSize()
-        .buttonStyle(KeyButtonStyle(compact: true))
+        .buttonStyle(KeyButtonStyle())
         .help(optionsSummary)
         .popover(isPresented: $editFolder, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 8) {
@@ -1151,8 +1239,7 @@ struct CCView: View {
     /// Link: new folders get the number of an existing Footage/B-Roll/audio folder.
     private var numberRow: some View {
         let groups = c.groups
-        return HStack(spacing: 8) {
-            label("NUMBER")
+        return HStack(spacing: 10) {
             Button("New") { c.linkNumber = nil }
                 .buttonStyle(KeyButtonStyle(kind: c.linkNumber == nil ? .accent : .plain, compact: true))
             Menu {
@@ -1512,4 +1599,55 @@ struct AnyInsettableShape: InsettableShape {
     }
     func path(in rect: CGRect) -> Path { _path(rect) }
     func inset(by amount: CGFloat) -> AnyInsettableShape { _inset(amount) }
+}
+
+/// "New project": name + location, created from the template (Settings) or the built-in structure.
+struct NewProjectSheet: View {
+    @EnvironmentObject var c: CCState
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var parent: URL? = CCPlan.projectsRoot
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("New project").font(Theme.ui(17, .bold))
+            InsetField(label: "Project name", text: $name)
+            HStack(spacing: 8) {
+                Text("in").foregroundStyle(Theme.muted)
+                Text(parent.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "choose a folder …")
+                    .font(Theme.mono(11)).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Button("Change …") { pickParent() }.buttonStyle(KeyButtonStyle(compact: true))
+            }
+            Text(CCPlan.templateFolder.map { "Template: " + $0.lastPathComponent } ?? "Template: built-in folder structure (set your own in Settings)")
+                .font(Theme.ui(11)).foregroundStyle(Theme.muted)
+            if let error { Text(error).font(Theme.ui(12, .semibold)).foregroundStyle(Theme.accent) }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.buttonStyle(KeyButtonStyle()).keyboardShortcut(.cancelAction)
+                Button("Create") { create() }
+                    .buttonStyle(KeyButtonStyle(kind: .accent))
+                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || parent == nil)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 440)
+    }
+
+    private func pickParent() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Create project here"
+        panel.directoryURL = parent
+        if panel.runModal() == .OK, let u = panel.url { parent = u }
+    }
+
+    private func create() {
+        guard let parent else { return }
+        if let e = c.createProject(named: name, in: parent) { error = e } else { dismiss() }
+    }
 }

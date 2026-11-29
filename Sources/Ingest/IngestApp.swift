@@ -21,6 +21,12 @@ struct IngestApp: App {
             MirrorState.cli(Array(args[(i + 1)...]))
             exit(0)
         }
+        // `Ingest --new-project <name> <parent folder>` – creates a project from the template (Settings) or the built-in structure.
+        if let i = args.firstIndex(of: "--new-project"), i + 2 < args.count {
+            do { print(try CCPlan.createProject(named: args[i + 1], in: URL(fileURLWithPath: args[i + 2])).path) }
+            catch { print("error: \(error.localizedDescription)") }
+            exit(0)
+        }
         if let i = args.firstIndex(of: "--cc") {
             CCPlan.cli(Array(args[(i + 1)...]))
             exit(0)
