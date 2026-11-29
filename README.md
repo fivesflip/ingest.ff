@@ -1,0 +1,62 @@
+# ingest.ff
+
+A macOS menu-bar app for getting footage off memory cards and keeping drives tidy. Built for real shoot days with Sony FX3/FX6, DJI and a Zoom F6, but it works with any camera that writes `DCIM`, `M4ROOT`/`PRIVATE/M4ROOT` or `XDROOT`.
+
+**Nothing is ever deleted from a card unless you explicitly press "Clear card …" – and even then it goes to the card's Trash.**
+
+![CC page](docs/cc-interview.png)
+
+## Pages
+
+| Page | What it does |
+|---|---|
+| **Ingest** | Reads a card, detects the camera, groups clips by day and checks what is already on your Mac or external drives. Copies only new files into `~/Movies/Footage/00_Inbox/<date>_<place>_<topic>_<camera>`, verifies them, tags them in Finder. Place/topic/destination can be set before the card goes in. Optional ProRes proxy generation. |
+| **Compact** | Finds duplicate folders and space hogs across drives. |
+| **Mirror** | Mirrors a drive to a backup drive (new, changed, moved files). |
+| **CC** | Automatic shoot-day ingest straight into a project folder – see below. |
+
+Choose the page the window opens with in **Settings** (⌘,).
+
+## CC page
+
+Press Start, insert cards – copying starts immediately, several cards run in parallel, cards are ejected when verified. A calm green panel tells you when the next card can go in.
+
+| Mode | Video | Audio (Zoom F6 etc.) |
+|---|---|---|
+| **Interview** | `02_Footage/01_Footage/<Title>_Cam/` – clips prefixed `FX3_` / `FX6_` | `03_Audio/01_Interview/<Title>_Zoom/`, mono tracks in `Mono/` |
+| **Footage** | `02_Footage/01_Footage/<NN>_<Camera>[_<Title>]/` | `03_Audio/01_Interview/<NN>_Zoom[_<Title>]/` |
+| **B-Roll** | `02_Footage/02_B-Roll/<NN>_<Camera>[_<Title>]/` | `03_Audio/03_SFX/<NN>_Zoom[_<Title>]/` |
+
+- **Numbers:** one number = one topic across Footage, B-Roll and audio. All cards of one run share the number; a new run gets the next free one. *Link to existing …* reuses a number. A second card of the same camera in one run becomes `FX3-B`.
+- **Cards** strip shows what is connected and its state; **In project** lists what has already been copied, per number.
+- **Anti-duplicate check** (Options): before copying, clips are matched (name + size) against the whole project. If some already exist elsewhere you choose: *Copy new clips only*, *Copy everything anyway* or *Skip card*. Turned off, everything is copied.
+- **Proxies** (Options): *From camera* (Sony `SUB` proxies, default) into a subfolder next to the footage, *Generate* ProRes 422 Proxy (720p, all audio tracks, timecode) in the background – needs [ffmpeg](https://ffmpeg.org) (`brew install ffmpeg`) – or *Off*. Folder name is configurable.
+- Copies go through `.part` files and are size-verified; re-inserting a half-copied card copies the rest.
+
+Missing project folders are created with the names above; existing ones are found by keyword ("Footage", "B-Roll", "Audio", "Interview", "SFX").
+
+![Duplicate decision](docs/cc-duplicates.png)
+
+## Build
+
+macOS 14+, Xcode command line tools (Swift 5.9+).
+
+```bash
+./build.sh            # → build/ingest.ff.app
+./build.sh --install  # also copies it to ~/Applications
+```
+
+To install somewhere else, put the folder path in a local `.install-dir` file (ignored by git). The app is ad-hoc signed – on first launch right-click → *Open*.
+
+## Command line
+
+```bash
+Ingest --cc <project> <title> [--footage|--broll] [--nr=<n>] [--proxies|--render-proxies] [--anti-dup [--only-new]] <card> …
+Ingest --mirror <source> <backup>
+Ingest --analyze <folder> …
+Ingest --snapshot <file.png> [cc] [broll|swap|dup] [hud] [dark]
+```
+
+## License
+
+MIT – see [LICENSE](LICENSE).

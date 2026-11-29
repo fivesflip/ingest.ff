@@ -1,0 +1,6 @@
+.build/
+.build-hud/
+build/
+.DS_Store
+*.part
+.install-dir

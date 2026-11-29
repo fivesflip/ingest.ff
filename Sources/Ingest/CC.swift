@@ -1,0 +1,1515 @@
+import SwiftUI
+import AppKit
+import UserNotifications
+
+/// "CC" (Crowd Ctrl): ingest shoot-day cards straight into the project folder.
+/// Every inserted card becomes its own job: detect, copy, verify size, eject.
+/// Several cards (e.g. Zoom SD and a CFexpress) run at the same time.
+/// Nothing is ever deleted from the cards.
+///
+/// Interview mode: F6 → 03_Audio/01_Interview/<Title>_Zoom (mono tracks in "Mono"),
+///                 FX3 + FX6 → 02_Footage/01_Footage/<Title>_Cam, files prefixed FX3_/FX6_.
+/// Footage mode:   each card → 02_Footage/01_Footage/<NN>_<Camera>[_<Title>]; audio → 03_Audio/01_Interview/<NN>_Zoom[_<Title>].
+/// B-Roll mode:    each card → 02_Footage/02_B-Roll/<NN>_<Camera>[_<Title>]; audio → 03_Audio/03_SFX/<NN>_Zoom[_<Title>].
+/// One number = one topic across Footage, B-Roll and audio. All cards of one run (cameras and Zoom)
+/// share the number; folders differ by camera name. A new run = next free number;
+/// "Link to existing …" picks an existing number instead.
+enum CCMode: String, CaseIterable, Identifiable {
+    case interview, footage, broll
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .interview: return "Interview"
+        case .footage: return "Footage"
+        case .broll: return "B-Roll"
+        }
+    }
+    /// Footage and B-Roll: every card gets its own numbered folder.
+    var numbered: Bool { self != .interview }
+}
+
+/// Proxies: none, the camera's own from the card, or rendered (ProRes Proxy via ffmpeg).
+enum CCProxy: String, CaseIterable, Identifiable {
+    case off, card, render
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .card: return "From camera"
+        case .render: return "Generate (ProRes)"
+        }
+    }
+}
+
+/// The three fixed slots in interview mode.
+enum CCKind: String, CaseIterable, Identifiable {
+    case audio, fx3, fx6
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .audio: return "F6 · Zoom audio"
+        case .fx3: return "CFexpress · FX3"
+        case .fx6: return "CFexpress · FX6"
+        }
+    }
+    var suffix: String {
+        switch self {
+        case .audio: return "Zoom"
+        case .fx3: return "FX3"
+        case .fx6: return "FX6"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .audio: return "waveform"
+        case .fx3: return "video.fill"
+        case .fx6: return "video"
+        }
+    }
+}
+
+/// Pure logic (no UI) so the app and the `--cc` command line behave the same.
+enum CCPlan {
+    /// Folder that holds the projects. Remembered as the parent of the last chosen project (also editable in Settings);
+    /// on launch the most recently modified project in it is preselected.
+    static var projectsRoot: URL? {
+        get { UserDefaults.standard.string(forKey: "cc.projectsRoot").map { URL(fileURLWithPath: $0) } }
+        set { UserDefaults.standard.set(newValue?.path, forKey: "cc.projectsRoot") }
+    }
+
+    static let videoExt: Set<String> = ["mp4", "mov", "mxf", "braw", "mts"]
+
+    /// „Interview Max Muster“ → „Interview_Max_Muster“
+    static func cleanTitle(_ s: String) -> String {
+        s.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .split(whereSeparator: \.isWhitespace).joined(separator: "_")
+    }
+
+    /// Most recently modified project folder in the projects folder.
+    static func newestProject() -> URL? {
+        guard let projectsRoot else { return nil }
+        let keys: [URLResourceKey] = [.isDirectoryKey, .contentModificationDateKey]
+        let dirs = (try? FileManager.default.contentsOfDirectory(at: projectsRoot, includingPropertiesForKeys: keys,
+                                                                  options: [.skipsHiddenFiles])) ?? []
+        return dirs.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }
+            .max { a, b in
+                let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                return da < db
+            }
+    }
+
+    static func subdirs(_ parent: URL) -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: [.isDirectoryKey],
+                                                        options: [.skipsHiddenFiles])) ?? [])
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    /// First subfolder whose name contains `keyword` – otherwise `fallback` (created when copying).
+    static func sub(_ parent: URL, _ keyword: String, fallback: String) -> URL {
+        subdirs(parent).first { $0.lastPathComponent.localizedCaseInsensitiveContains(keyword) }
+            ?? parent.appendingPathComponent(fallback)
+    }
+
+    static func footage(_ p: URL) -> URL { sub(p, "Footage", fallback: "02_Footage") }
+    static func audio(_ p: URL) -> URL { sub(p, "Audio", fallback: "03_Audio") }
+    /// Proxys liegen als Unterordner direkt beim Footage: <Titel>_Cam/Proxy, 01_FX3_Stadion/Proxy …
+    static var proxyFolder: String { ProxyRender.folderName }
+
+    /// Interview-Ziel je Platz.
+    static func dest(_ kind: CCKind, project: URL, title: String) -> URL {
+        let t = cleanTitle(title)
+        switch kind {
+        case .audio: return sub(audio(project), "Interview", fallback: "01_Interview").appendingPathComponent("\(t)_Zoom")
+        case .fx3, .fx6: return sub(footage(project), "Footage", fallback: "01_Footage").appendingPathComponent("\(t)_Cam")
+        }
+    }
+
+    /// B-Roll-Elternordner: Video → 02_Footage/02_B-Roll, Ton → 03_Audio/03_SFX.
+    static func brollParent(audio isAudio: Bool, project: URL) -> URL {
+        isAudio ? sub(audio(project), "SFX", fallback: "03_SFX") : sub(footage(project), "B-Roll", fallback: "02_B-Roll")
+    }
+
+    /// Parent folder of the numbered folders per mode.
+    static func numberedParent(_ mode: CCMode, audio isAudio: Bool, project: URL) -> URL {
+        switch mode {
+        case .broll: return brollParent(audio: isAudio, project: project)
+        default:
+            return isAudio ? sub(audio(project), "Interview", fallback: "01_Interview")
+                           : sub(footage(project), "Footage", fallback: "01_Footage")
+        }
+    }
+
+    /// All folders sharing one number pool: 01_Footage, 02_B-Roll, 01_Interview, 03_SFX.
+    static func numberPool(project: URL) -> [URL] {
+        [false, true].flatMap { a in [CCMode.footage, .broll].map { numberedParent($0, audio: a, project: project) } }
+    }
+
+    struct Group: Identifiable, Hashable { let number: Int; let name: String; let place: String; var id: String { place + name } }
+
+    /// All numbered folders in Footage, B-Roll and audio (for "Link to existing …").
+    static func numberedGroups(project: URL) -> [Group] {
+        numberPool(project: project).flatMap { parent in
+            subdirs(parent).compactMap { d in
+                number(d.lastPathComponent).map { Group(number: $0, name: d.lastPathComponent, place: parent.lastPathComponent) }
+            }
+        }
+        .sorted { ($0.number, $0.place) < ($1.number, $1.place) }
+    }
+
+    /// Next free number across all four folders.
+    static func nextNumber(project: URL, reserved: Set<Int>) -> Int {
+        let used = numberPool(project: project).flatMap(subdirs).compactMap { number($0.lastPathComponent) }
+        return (Set(used).union(reserved).max() ?? 0) + 1
+    }
+
+    /// Camera by file type (interview): the FX6 records XAVC as MXF, the FX3 as MP4.
+    static func camera(_ url: URL) -> CCKind {
+        url.pathExtension.lowercased() == "mxf" ? .fx6 : .fx3
+    }
+
+    /// The F6 writes a stereo mix (…_TrL_R.WAV) and mono tracks (…_Tr1.WAV …) per take: mono goes into "Mono".
+    static func isMonoTrack(_ url: URL) -> Bool {
+        url.lastPathComponent.range(of: "_Tr\\d+\\.wav$", options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    // MARK: Reading a card
+
+    struct CardScan {
+        var audio = false
+        var files: [MediaFile] = []
+        var proxies: [MediaFile] = []
+        var camera = ""          // „FX3“, „FX6“, „Zoom“, „Fuji“ …
+        var camKind: CCKind = .fx3
+        var signature = ""
+        var bytes: Int64 { (files + proxies).reduce(0) { $0 + $1.size } }
+    }
+
+    /// Sony camera proxies (FX3: PRIVATE/M4ROOT/SUB or M4ROOT/SUB on CFexpress A, FX6: XDROOT/Sub).
+    static func proxyFiles(_ vol: URL) -> [MediaFile] {
+        let fm = FileManager.default
+        return ["PRIVATE/M4ROOT/SUB", "M4ROOT/SUB", "XDROOT/Sub"].flatMap { rel -> [MediaFile] in
+            let dir = vol.appendingPathComponent(rel)
+            let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+                                                     options: [.skipsHiddenFiles])) ?? []
+            return items.filter { videoExt.contains($0.pathExtension.lowercased()) }.compactMap { u in
+                let v = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                guard let s = v?.fileSize else { return nil }
+                return MediaFile(url: u, size: Int64(s), date: v?.contentModificationDate ?? Date(), hint: "")
+            }
+        }
+        .sorted { $0.url.path < $1.url.path }
+    }
+
+    static func scan(_ vol: URL, mode: CCMode, proxies withProxies: Bool) -> CardScan {
+        var s = CardScan()
+        s.audio = CardScanner.isAudioCard(vol)
+        var files = CardScanner.scan(vol).filter {
+            let ext = $0.url.pathExtension.lowercased()
+            if s.audio { return ext == "wav" }
+            // Interview: nur Clips. B-Roll: alles an Medien (auch Fotos), aber keine Sidecars wie XML.
+            return mode == .interview ? videoExt.contains(ext) : ext != "wav"
+        }
+        let det = CameraDetector(card: vol)
+        for i in files.indices {
+            det.detect(&files[i])
+            let ext = files[i].url.pathExtension.lowercased()
+            if ext == "mxf", files[i].camera.isEmpty || files[i].camera == "Sony" { files[i].camera = "FX6" }
+            // „ILME-FX6V“ / „FX6VK“ → „FX6“, „FX30“ bleibt
+            if let r = files[i].camera.range(of: "^FX\\d+(?=V)", options: .regularExpression) { files[i].camera = String(files[i].camera[r]) }
+        }
+        s.files = files.sorted { $0.url.path < $1.url.path }
+        if withProxies, !s.audio { s.proxies = proxyFiles(vol) }
+        s.camKind = s.files.contains { camera($0.url) == .fx6 } ? .fx6 : .fx3
+        if s.audio {
+            s.camera = "Zoom"
+        } else {
+            // most common camera on the card
+            let counts = Dictionary(grouping: s.files.map { $0.camera.isEmpty ? "Cam" : $0.camera }, by: { $0 }).mapValues(\.count)
+            s.camera = counts.max { $0.value < $1.value }?.key ?? "Cam"
+        }
+        let uuid = (try? vol.resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString ?? ""
+        s.signature = uuid + "#" + s.files.map { "\($0.url.lastPathComponent)|\($0.size)" }.joined(separator: ";")
+        return s
+    }
+
+    // MARK: Ziel bestimmen
+
+    enum Assignment: Equatable { case slot(CCKind), duplicate(CCKind) }
+
+    /// Interview: which slot does the card get? `taken` = slots currently copying.
+    static func assign(_ s: CardScan, done: [CCKind: String], taken: Set<CCKind> = []) -> Assignment {
+        if let k = done.first(where: { $0.value == s.signature })?.key { return .duplicate(k) }
+        let k: CCKind = s.audio ? .audio : s.camKind
+        return .slot(k)
+    }
+
+    struct BrollTarget { var dir: URL; var number: Int; var allThere: Bool }
+
+    /// Footage/B-Roll: if files of this card already sit in a numbered folder, that folder is reused
+    /// (copy the rest); otherwise `link` (an existing number) or the next free number
+    /// across all folders.
+    /// `taken`: folders another card already uses in this run – a second card of the same camera becomes "FX3-B".
+    static func brollTarget(_ s: CardScan, mode: CCMode = .broll, project: URL, title: String,
+                            reserved: Set<Int>, link: Int? = nil, taken: Set<String> = [], resume: Bool = true) -> BrollTarget {
+        let parent = numberedParent(mode, audio: s.audio, project: project)
+        let fm = FileManager.default
+        let mine = Set(s.files.map { "\($0.url.lastPathComponent.uppercased())|\($0.size)" })
+        for d in subdirs(parent) where resume {
+            guard let n = number(d.lastPathComponent) else { continue }
+            var hits = 0
+            if let e = fm.enumerator(at: d, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) {
+                for case let u as URL in e {
+                    let sz = (try? u.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? -1
+                    if mine.contains("\(u.lastPathComponent.uppercased())|\(sz)") { hits += 1 }
+                }
+            }
+            if hits > 0 { return BrollTarget(dir: d, number: n, allThere: hits >= mine.count) }
+        }
+        let n = link ?? nextNumber(project: project, reserved: reserved)
+        let t = cleanTitle(title)
+        func name(_ cam: String) -> String { [String(format: "%02d", n), cam, t].filter { !$0.isEmpty }.joined(separator: "_") }
+        let cam = cleanTitle(s.camera)
+        var dir = parent.appendingPathComponent(name(cam))
+        for letter in "BCDEFGH" where taken.contains(dir.path) {
+            dir = parent.appendingPathComponent(name("\(cam)-\(letter)"))
+        }
+        return BrollTarget(dir: dir, number: n, allThere: false)
+    }
+
+    /// Leading number of a folder ("03_FX3_Stadium" → 3).
+    static func number(_ name: String) -> Int? {
+        guard let r = name.range(of: "^\\d+(?=_)", options: .regularExpression) else { return nil }
+        return Int(name[r])
+    }
+
+    // MARK: Kopieren
+
+    struct Item { let src: MediaFile; let dir: URL; let name: String }
+
+    /// What goes where: mono tracks into "Mono", interview clips prefixed FX3_/FX6_, proxies into <folder>/Proxy.
+    static func items(_ s: CardScan, mode: CCMode, base: URL, project: URL) -> [Item] {
+        func name(_ u: URL) -> String {
+            mode == .interview && !s.audio ? "\(camera(u).suffix)_\(u.lastPathComponent)" : u.lastPathComponent
+        }
+        let proxyDir = base.appendingPathComponent(proxyFolder)
+        return s.files.map { f in
+            Item(src: f, dir: s.audio && isMonoTrack(f.url) ? base.appendingPathComponent("Mono") : base, name: name(f.url))
+        } + s.proxies.map { p in
+            // Proxies are always MP4 – the prefix comes from the card's camera, not the file type.
+            Item(src: p, dir: proxyDir, name: mode == .interview ? "\(s.camKind.suffix)_\(p.url.lastPathComponent)" : p.url.lastPathComponent)
+        }
+    }
+
+    /// Proxy-Ziel eines kopierten Clips (nur Video, keine Fotos/Ton, keine Kamera-Proxys).
+    static func proxyTarget(_ it: Item, dst: URL, base: URL, project: URL) -> URL? {
+        guard videoExt.contains(dst.pathExtension.lowercased()), it.dir == base else { return nil }
+        return ProxyRender.target(for: dst, in: base.appendingPathComponent(proxyFolder))
+    }
+
+    // MARK: Overview
+
+    /// What is already in the project, grouped by folder number (numbered folders first, then the rest).
+    static func overview(project: URL) -> [CCState.OverviewRow] {
+        let places: [(String, URL)] = [("Footage", numberedParent(.footage, audio: false, project: project)),
+                                       ("B-Roll", numberedParent(.broll, audio: false, project: project)),
+                                       ("Interview audio", numberedParent(.footage, audio: true, project: project)),
+                                       ("SFX", numberedParent(.broll, audio: true, project: project))]
+        let fm = FileManager.default
+        let proxy = proxyFolder.uppercased()
+        var byNumber: [Int: [CCState.OverviewEntry]] = [:]
+        var loose: [CCState.OverviewEntry] = []
+        for (place, parent) in places {
+            for d in subdirs(parent) {
+                var files = 0, bytes: Int64 = 0
+                if let e = fm.enumerator(at: d, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                                         options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
+                    for case let u as URL in e {
+                        if u.lastPathComponent.uppercased() == proxy { e.skipDescendants(); continue }
+                        guard let v = try? u.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), v.isRegularFile == true else { continue }
+                        files += 1; bytes += Int64(v.fileSize ?? 0)
+                    }
+                }
+                let entry = CCState.OverviewEntry(place: place, name: d.lastPathComponent, files: files, bytes: bytes)
+                if let n = number(d.lastPathComponent) { byNumber[n, default: []].append(entry) } else if files > 0 { loose.append(entry) }
+            }
+        }
+        var rows = byNumber.keys.sorted().map { CCState.OverviewRow(number: $0, entries: byNumber[$0]!) }
+        if !loose.isEmpty { rows.append(CCState.OverviewRow(number: nil, entries: loose)) }
+        return rows
+    }
+
+    // MARK: Anti-Duplicate
+
+    struct Duplicate { let file: MediaFile; let existing: URL }
+
+    /// Key for matching: name without FX3_/FX6_ prefix (uppercased) + size.
+    static func dupKey(_ name: String, _ size: Int64) -> String {
+        var n = name.uppercased()
+        if let r = n.range(of: "^FX\\d+_", options: .regularExpression) { n.removeSubrange(r) }
+        return "\(n)|\(size)"
+    }
+
+    /// Clips of this card that already exist elsewhere in the project (02_Footage, 03_Audio) – except in the target folder.
+    static func duplicates(_ s: CardScan, project: URL, base: URL) -> [Duplicate] {
+        let want = Dictionary(s.files.map { (dupKey($0.url.lastPathComponent, $0.size), $0) }, uniquingKeysWith: { a, _ in a })
+        let fm = FileManager.default
+        var found: [Duplicate] = []
+        var seen: Set<String> = []
+        let basePath = base.standardizedFileURL.path + "/"
+        for root in [footage(project), audio(project)] {
+            guard let e = fm.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                                        options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+            for case let u as URL in e {
+                if u.standardizedFileURL.path.hasPrefix(basePath) { continue }
+                guard let v = try? u.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), v.isRegularFile == true,
+                      let sz = v.fileSize else { continue }
+                let k = dupKey(u.lastPathComponent, Int64(sz))
+                if let f = want[k], !seen.contains(k) { seen.insert(k); found.append(Duplicate(file: f, existing: u)) }
+            }
+        }
+        return found
+    }
+
+    /// Without the duplicate clips (and without their camera proxies "<Clip>S03.MP4").
+    static func withoutDuplicates(_ items: [Item], _ d: [Duplicate]) -> [Item] {
+        let paths = Set(d.map(\.file.url.path))
+        let stems = Set(d.map { $0.file.url.deletingPathExtension().lastPathComponent.uppercased() })
+        return items.filter { it in
+            if paths.contains(it.src.url.path) { return false }
+            let st = it.src.url.deletingPathExtension().lastPathComponent.uppercased()
+            return !stems.contains { st.hasPrefix($0) && st.count > $0.count }
+        }
+    }
+
+    struct Result { var ok = 0; var skipped = 0; var failed: [String] = []; var bytes: Int64 = 0 }
+
+    /// Copies via a .part file, then verifies the size. Same-size file at the destination → skipped;
+    /// same name with a different size → the new file gets the card folder as prefix.
+    /// `onFile` reports every finished (or already present) file at the destination – proxy rendering starts there.
+    static func copy(_ items: [Item], flag: CancelFlag, progress: (Int64) -> Void,
+                     onFile: (Item, URL) -> Void = { _, _ in }) -> Result {
+        let fm = FileManager.default
+        var r = Result()
+        func size(_ u: URL) -> Int64? { (try? fm.attributesOfItem(atPath: u.path))?[.size] as? Int64 }
+        for it in items {
+            if flag.cancelled { break }
+            do { try fm.createDirectory(at: it.dir, withIntermediateDirectories: true) }
+            catch { r.failed.append(it.name); continue }
+            var dst = it.dir.appendingPathComponent(it.name)
+            if let s = size(dst), s != it.src.size {
+                dst = it.dir.appendingPathComponent("\(it.src.url.deletingLastPathComponent().lastPathComponent)_\(it.name)")
+            }
+            if size(dst) == it.src.size { r.skipped += 1; r.bytes += it.src.size; progress(it.src.size); onFile(it, dst); continue }
+            do {
+                if size(dst) != nil { throw CocoaError(.fileWriteFileExists) }
+                try Copier.copy(it.src.url, to: dst, flag: flag) { r.bytes += $0; progress($0) }
+                guard size(dst) == it.src.size else { throw CocoaError(.fileWriteUnknown) }
+                r.ok += 1
+                onFile(it, dst)
+            } catch is CancellationError {
+                break
+            } catch {
+                r.failed.append(it.name)
+            }
+        }
+        return r
+    }
+
+    /// `Ingest --cc <projektordner> <titel> [--broll] [--proxies|--render-proxies] <karte> [<karte> …]` – gleiche Logik ohne Fenster.
+    static func cli(_ args: [String]) {
+        let mode: CCMode = args.contains("--broll") ? .broll : args.contains("--footage") ? .footage : .interview
+        let link = args.first { $0.hasPrefix("--nr=") }.flatMap { Int($0.dropFirst(5)) }
+        let render = args.contains("--render-proxies")
+        let withProxies = args.contains("--proxies") && !render
+        let rest = args.filter { !$0.hasPrefix("--") }
+        guard rest.count >= 3 else { print("Ingest --cc <project folder> <title> [--footage|--broll] [--nr=<n>] [--proxies|--render-proxies] [--anti-dup [--only-new]] <card> …"); return }
+        let project = URL(fileURLWithPath: rest[0]), title = rest[1]
+        var done: [CCKind: String] = [:]
+        var session = link            // one call = one run = one number
+        var taken: Set<String> = []
+        for path in rest.dropFirst(2) {
+            let vol = URL(fileURLWithPath: path)
+            let s = scan(vol, mode: mode, proxies: withProxies)
+            let base: URL
+            switch mode {
+            case .interview:
+                switch assign(s, done: done) {
+                case .duplicate(let k), .slot(let k):
+                    base = dest(k, project: project, title: title)
+                    done[k] = s.signature
+                }
+            case .footage, .broll:
+                let t = brollTarget(s, mode: mode, project: project, title: title, reserved: [], link: session, taken: taken)
+                if t.allThere { print("\(vol.lastPathComponent): already in \(t.dir.lastPathComponent) – skipped"); continue }
+                session = session ?? t.number
+                taken.insert(t.dir.path)
+                base = t.dir
+            }
+            var list = items(s, mode: mode, base: base, project: project)
+            if args.contains("--anti-dup") {
+                let d = duplicates(s, project: project, base: base)
+                if !d.isEmpty {
+                    print("  ⚠︎ \(d.count) clips already exist elsewhere, e.g. \(d[0].existing.path)")
+                    if args.contains("--only-new") { list = withoutDuplicates(list, d) }
+                }
+            }
+            var todo: [(URL, URL)] = []
+            let r = copy(list, flag: CancelFlag(), progress: { _ in }) { it, dst in
+                if render, let t = proxyTarget(it, dst: dst, base: base, project: project) { todo.append((dst, t)) }
+            }
+            print("\(vol.lastPathComponent) [\(s.camera)] → \(base.lastPathComponent): \(r.ok) copied, \(r.skipped) already there, \(r.failed.count) failed")
+            for (src, t) in todo {
+                let ok = ProxyRender.render(src, to: t, flag: CancelFlag())
+                print("  Proxy \(t.lastPathComponent): \(ok ? "ok" : "FAILED")")
+            }
+        }
+    }
+}
+
+@MainActor
+final class CCState: ObservableObject {
+    /// While CC is armed, the regular Ingest page leaves inserted cards alone.
+    static var armedNow = false
+
+    enum Phase { case reading, waiting, copying, done, failed }
+    /// Answer to the duplicate warning.
+    enum DupChoice { case all, onlyNew, skip }
+
+    struct Job: Identifiable {
+        let id = UUID()
+        var volume: String
+        var volumePath: String
+        var kind: CCKind?          // interview slot
+        var camera = ""
+        var dest = ""              // relative to the project
+        var count = 0
+        var bytes: Int64 = 0
+        var progress = 0.0
+        var speed = ""
+        var phase: Phase = .reading
+        var signature = ""
+        var number: Int?
+        var note = ""
+        var dupCount = 0           // clips that already exist elsewhere in the project
+        var dupWhere = ""          // example folders (relative to the project)
+        var proxyTotal = 0         // proxies to render
+        var proxyDone = 0
+        var proxyFailed = 0
+        var proxyProgress = 0.0    // current clip
+        var proxyPending: Int { proxyTotal - proxyDone - proxyFailed }
+    }
+
+    /// A card that is currently mounted.
+    struct Connected: Identifiable { let path: String; let name: String; let audio: Bool; var id: String { path } }
+
+    /// Project overview: what has already been copied, per number.
+    struct OverviewEntry: Identifiable { let place: String; let name: String; let files: Int; let bytes: Int64; var id: String { place + "/" + name } }
+    struct OverviewRow: Identifiable { let number: Int?; let entries: [OverviewEntry]; var id: Int { number ?? -1 } }
+
+    private let defaults = UserDefaults.standard
+    @Published var title: String { didSet { defaults.set(title, forKey: "cc.title") } }
+    @Published var project: String {
+        didSet { defaults.set(project, forKey: "cc.project"); linkNumber = nil; refreshOverview() }
+    }
+    @Published var mode: CCMode { didSet { defaults.set(mode.rawValue, forKey: "cc.mode") } }
+    @Published var autoEject: Bool { didSet { defaults.set(autoEject, forKey: "cc.eject") } }
+    /// Before copying, check whether clips already exist in another folder of the project.
+    @Published var antiDuplicate: Bool { didSet { defaults.set(antiDuplicate, forKey: "cc.antidup") } }
+    @Published var proxyMode: CCProxy { didSet { defaults.set(proxyMode.rawValue, forKey: "cc.proxyMode") } }
+    /// Footage/B-Roll: new folders get this existing number (they belong to that topic). nil = next free number.
+    @Published var linkNumber: Int?
+    /// Number of this run: the first card sets it, all others (Zoom included) get the same.
+    @Published private(set) var sessionNumber: Int?
+    @Published var armed = false {
+        didSet {
+            Self.armedNow = armed
+            if armed, !oldValue { message = nil; sessionNumber = nil; check() }
+        }
+    }
+    @Published var jobs: [Job] = []
+    @Published var message: String?
+    @Published private(set) var connected: [Connected] = []
+    @Published private(set) var overview: [OverviewRow] = []
+    @Published private(set) var overviewLoading = false
+
+    /// Cards already handled in this session (while they stay mounted).
+    private var seen: Set<String> = []
+    private var flags: [UUID: CancelFlag] = [:]
+    private var dupAnswers: [UUID: CheckedContinuation<DupChoice, Never>] = [:]
+    private var activity: NSObjectProtocol?
+    /// Proxies render one after another in their own queue, independent of copying.
+    private let renderQueue = DispatchQueue(label: "cc.proxies", qos: .utility)
+    private var renderFlag = CancelFlag()
+    private var overviewToken = UUID()
+
+    /// Test: `Ingest --cc-test <mount dir> <project> <title> [broll|footage] [render]` – only cards under <mount dir>, armed at once.
+    private var testRoot: String?
+    /// Preview data: never touches cards and never copies anything.
+    private let isMock: Bool
+
+    init(mock: Bool = false) {
+        isMock = mock
+        title = defaults.string(forKey: "cc.title") ?? ""
+        project = defaults.string(forKey: "cc.project") ?? ""
+        mode = CCMode(rawValue: defaults.string(forKey: "cc.mode") ?? "") ?? .interview
+        autoEject = defaults.object(forKey: "cc.eject") as? Bool ?? true
+        antiDuplicate = defaults.object(forKey: "cc.antidup") as? Bool ?? true
+        // Default: take the camera's own proxies from the card.
+        proxyMode = CCProxy(rawValue: defaults.string(forKey: "cc.proxyMode") ?? "") ?? .card
+        if mock { return }
+        if projectURL == nil, let p = CCPlan.newestProject() { project = p.path }
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--cc-test"), i + 3 < args.count {
+            testRoot = args[i + 1]; project = args[i + 2]; title = args[i + 3]
+            mode = args.contains("broll") ? .broll : args.contains("footage") ? .footage : .interview
+            if args.contains("render") { proxyMode = .render }
+            DispatchQueue.main.async { self.armed = true }
+        }
+        let nc = NSWorkspace.shared.notificationCenter
+        for n in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            nc.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.volumesChanged() }
+            }
+        }
+        connected = cardVolumes().map(Self.describe)
+        refreshOverview()
+    }
+
+    // MARK: Derived
+
+    var projectURL: URL? {
+        var dir: ObjCBool = false
+        return !project.isEmpty && FileManager.default.fileExists(atPath: project, isDirectory: &dir) && dir.boolValue
+            ? URL(fileURLWithPath: project) : nil
+    }
+    var cleanTitle: String { CCPlan.cleanTitle(title) }
+    var canArm: Bool { projectURL != nil && (mode.numbered || !cleanTitle.isEmpty) }
+    var busy: Bool { jobs.contains { $0.phase == .reading || $0.phase == .waiting || $0.phase == .copying } }
+    /// Proxies still rendering (across all cards).
+    var proxyPending: Int { jobs.reduce(0) { $0 + $1.proxyPending } }
+    var proxyTotal: Int { jobs.reduce(0) { $0 + $1.proxyTotal } }
+    var proxyDone: Int { jobs.reduce(0) { $0 + $1.proxyDone } }
+    var active: [Job] { jobs.filter { $0.phase == .reading || $0.phase == .waiting || $0.phase == .copying } }
+    var doneJobs: [Job] { jobs.filter { $0.phase == .done } }
+    var waiting: [Job] { jobs.filter { $0.phase == .waiting } }
+
+    /// Interview: current state of a slot (done > running > failed).
+    func slot(_ k: CCKind) -> Job? {
+        let js = jobs.filter { $0.kind == k }
+        return js.last { $0.phase == .copying || $0.phase == .waiting || $0.phase == .reading }
+            ?? js.last { $0.phase == .done } ?? js.last
+    }
+    func slotDone(_ k: CCKind) -> Bool { jobs.contains { $0.kind == k && $0.phase == .done } }
+    var allDone: Bool { mode == .interview && CCKind.allCases.allSatisfy(slotDone) && !busy }
+    var doneCount: Int { mode == .interview ? CCKind.allCases.filter(slotDone).count : doneJobs.count }
+    /// Next slot still missing a card (not done, not in progress) – cameras first,
+    /// because both CFexpress cards go through the same reader one after another.
+    var missingKind: CCKind? {
+        [CCKind.fx3, .fx6, .audio].first { k in !slotDone(k) && ![.copying, .waiting, .reading].contains(slot(k)?.phase) }
+    }
+
+    /// Show green when the next card can go in. Interview: only once the first CFexpress is done
+    /// (the Zoom SD alone doesn't count). Footage/B-Roll: as soon as a card is done and nothing else runs.
+    var swapReady: Bool {
+        guard armed, doneCount > 0, !jobs.contains(where: { $0.phase == .reading || $0.phase == .waiting }) else { return false }
+        guard mode == .interview else { return !busy }
+        return (slotDone(.fx3) || slotDone(.fx6)) && !allDone && missingKind != nil
+    }
+
+    func destText(_ k: CCKind) -> String {
+        if let d = slot(k)?.dest, !d.isEmpty { return d }
+        guard let p = projectURL else { return "–" }
+        return rel(CCPlan.dest(k, project: p, title: cleanTitle.isEmpty ? "Title" : cleanTitle), p)
+    }
+
+    /// Preview of the next Footage/B-Roll folder.
+    var nextBrollText: String {
+        guard let p = projectURL else { return "–" }
+        let parent = CCPlan.numberedParent(mode, audio: false, project: p)
+        let num = linkNumber ?? sessionNumber ?? CCPlan.nextNumber(project: p, reserved: reservedNumbers)
+        return rel(parent, p) + "/" + [String(format: "%02d", num), "<Camera>", cleanTitle].filter { !$0.isEmpty }.joined(separator: "_")
+    }
+
+    /// Numbers that running/finished jobs of this session already use.
+    private var reservedNumbers: Set<Int> { Set(jobs.compactMap(\.number)) }
+
+    /// Existing numbered folders (Footage, B-Roll, audio) for linking.
+    var groups: [CCPlan.Group] { projectURL.map { CCPlan.numberedGroups(project: $0) } ?? [] }
+
+    /// Status text for a connected card.
+    func status(of card: Connected) -> String {
+        guard let j = jobs.last(where: { $0.volumePath == card.path }) else {
+            return armed ? "waiting" : "press Start"
+        }
+        switch j.phase {
+        case .reading: return "reading …"
+        case .waiting: return "decide!"
+        case .copying: return "\(Int(j.progress * 100)) %"
+        case .done: return "done"
+        case .failed: return "incomplete"
+        }
+    }
+
+    private func rel(_ u: URL, _ p: URL) -> String { String(u.path.dropFirst(p.path.count + 1)) }
+
+    // MARK: Actions
+
+    func chooseProject() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Use as project"
+        panel.directoryURL = projectURL ?? CCPlan.projectsRoot
+        if panel.runModal() == .OK, let u = panel.url {
+            project = u.path
+            CCPlan.projectsRoot = u.deletingLastPathComponent()
+        }
+    }
+
+    func reveal() {
+        if let p = projectURL { NSWorkspace.shared.activateFileViewerSelecting([p]) }
+    }
+
+    func reset() {
+        guard !busy, proxyPending == 0 else { return }
+        jobs = []; message = nil; seen = []; sessionNumber = nil
+    }
+
+    func cancel() {
+        flags.values.forEach { $0.cancelled = true }
+        for id in Array(dupAnswers.keys) { answerDuplicates(id, .skip) }
+        renderFlag.cancelled = true
+        renderFlag = CancelFlag()
+    }
+
+    /// Re-reads what is already in the project, per number (in the background).
+    func refreshOverview() {
+        guard !isMock, let p = projectURL else { overview = []; return }
+        let token = UUID()
+        overviewToken = token
+        overviewLoading = true
+        Task.detached(priority: .utility) { [weak self] in
+            let rows = CCPlan.overview(project: p)
+            await MainActor.run {
+                guard let self, self.overviewToken == token else { return }
+                self.overview = rows
+                self.overviewLoading = false
+            }
+        }
+    }
+
+    // MARK: Cards
+
+    private func cardVolumes() -> [URL] {
+        let keys: [URLResourceKey] = [.volumeIsRootFileSystemKey, .volumeIsLocalKey]
+        return (FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys,
+                                                      options: testRoot == nil ? [.skipHiddenVolumes] : []) ?? [])
+            .filter {
+                let v = try? $0.resourceValues(forKeys: Set(keys))
+                if let t = testRoot, !$0.path.hasPrefix(t) { return false }
+                return v?.volumeIsRootFileSystem != true && v?.volumeIsLocal != false && CardScanner.isCard($0)
+            }
+    }
+
+    private static func describe(_ u: URL) -> Connected {
+        Connected(path: u.path, name: u.lastPathComponent, audio: CardScanner.isAudioCard(u))
+    }
+
+    private func volumesChanged() {
+        let vols = cardVolumes()
+        connected = vols.map(Self.describe)
+        let mounted = Set(vols.map(\.path))
+        seen.formIntersection(mounted)
+        for j in active where !mounted.contains(j.volumePath) {
+            flags[j.id]?.cancelled = true
+            answerDuplicates(j.id, .skip)
+            message = "\(j.volume) was removed while copying."
+        }
+        check()
+    }
+
+    /// Every mounted card not handled yet gets its own job right away – including cards
+    /// that were already inserted before Start.
+    private func check() {
+        guard !isMock, armed, projectURL != nil else { return }
+        for vol in cardVolumes() where !seen.contains(vol.path) {
+            seen.insert(vol.path)
+            start(vol)
+        }
+    }
+
+    private func start(_ vol: URL) {
+        guard !isMock, let proj = projectURL else { return }
+        let job = Job(volume: vol.lastPathComponent, volumePath: vol.path)
+        let id = job.id
+        jobs.append(job)
+        let flag = CancelFlag()
+        flags[id] = flag
+        if activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled],
+                                                             reason: "ingest is copying footage")
+        }
+        let mode = self.mode, proxies = self.proxyMode == .card
+        let render = self.proxyMode == .render && ProxyRender.available
+        let rflag = renderFlag
+        let antiDup = antiDuplicate
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let scan = CCPlan.scan(vol, mode: mode, proxies: proxies)
+            guard let self else { return }
+            // Pick the destination on the main actor so parallel cards never collide.
+            guard let base = await self.claim(id, scan: scan, project: proj) else { return }
+            var items = CCPlan.items(scan, mode: mode, base: base, project: proj)
+            if antiDup {
+                let dupes = CCPlan.duplicates(scan, project: proj, base: base)
+                if !dupes.isEmpty {
+                    switch await self.askDuplicates(id, dupes, project: proj) {
+                    case .all: break
+                    case .onlyNew: items = CCPlan.withoutDuplicates(items, dupes)
+                    case .skip: await self.skipCard(id, vol: vol); return
+                    }
+                }
+            }
+            let total = max(1, items.reduce(0) { $0 + $1.src.size })
+            await self.setBytes(id, total)
+            let begin = Date()
+            var sent: Int64 = 0, lastUI = Date.distantPast
+            if render {
+                let n = items.filter { CCPlan.videoExt.contains($0.src.url.pathExtension.lowercased()) && $0.dir == base }.count
+                await self.setProxyTotal(id, n)
+            }
+            let r = CCPlan.copy(items, flag: flag, progress: { n in
+                sent += n
+                if Date().timeIntervalSince(lastUI) > 0.25 {
+                    lastUI = Date()
+                    let d = sent
+                    Task { @MainActor in self.showProgress(id, d, total, begin) }
+                }
+            }, onFile: { it, dst in
+                // A proxy starts as soon as its clip is copied.
+                guard render, let t = CCPlan.proxyTarget(it, dst: dst, base: base, project: proj) else { return }
+                self.renderQueue.async { self.renderOne(id, dst, t, rflag) }
+            })
+            await self.finish(id, vol: vol, result: r, cancelled: flag.cancelled)
+        }
+    }
+
+    private func index(_ id: UUID) -> Int? { jobs.firstIndex { $0.id == id } }
+
+    /// Pauses the job and waits for "Copy new only" / "Copy all anyway" / "Skip card".
+    private func askDuplicates(_ id: UUID, _ d: [CCPlan.Duplicate], project: URL) async -> DupChoice {
+        guard let i = index(id) else { return .skip }
+        jobs[i].phase = .waiting
+        jobs[i].dupCount = d.count
+        let dirs = Set(d.map { rel($0.existing.deletingLastPathComponent(), project) })
+        jobs[i].dupWhere = dirs.sorted().prefix(2).joined(separator: ", ") + (dirs.count > 2 ? " …" : "")
+        notify("Possible duplicates", "\(jobs[i].volume): \(d.count) clips already exist in \(jobs[i].dupWhere)")
+        NSApp.activate(ignoringOtherApps: true)
+        let choice = await withCheckedContinuation { dupAnswers[id] = $0 }
+        if let i = index(id), choice != .skip { jobs[i].phase = .copying }
+        return choice
+    }
+
+    func answerDuplicates(_ id: UUID, _ choice: DupChoice) {
+        dupAnswers.removeValue(forKey: id)?.resume(returning: choice)
+    }
+
+    private func skipCard(_ id: UUID, vol: URL) {
+        guard let i = index(id) else { return }
+        message = "\(jobs[i].volume) skipped – already in the project."
+        jobs.remove(at: i)
+        flags[id] = nil
+        endActivityIfIdle()
+        if autoEject { try? NSWorkspace.shared.unmountAndEjectDevice(at: vol) }
+    }
+
+    private func setProxyTotal(_ id: UUID, _ n: Int) {
+        if let i = index(id) { jobs[i].proxyTotal = n }
+    }
+
+    private func setBytes(_ id: UUID, _ n: Int64) {
+        if let i = index(id) { jobs[i].bytes = n }
+    }
+
+    /// Runs on `renderQueue` (one proxy at a time).
+    nonisolated private func renderOne(_ id: UUID, _ src: URL, _ dst: URL, _ flag: CancelFlag) {
+        var ok = false
+        if !flag.cancelled {
+            var last = Date.distantPast
+            ok = ProxyRender.render(src, to: dst, flag: flag) { p in
+                guard Date().timeIntervalSince(last) > 0.25 else { return }
+                last = Date()
+                Task { @MainActor in self.proxyStep(id, progress: p) }
+            }
+        }
+        let cancelled = flag.cancelled
+        Task { @MainActor in self.proxyFinished(id, ok: ok, cancelled: cancelled, name: dst.lastPathComponent) }
+    }
+
+    private func proxyStep(_ id: UUID, progress: Double) {
+        if let i = index(id) { jobs[i].proxyProgress = progress }
+    }
+
+    private func proxyFinished(_ id: UUID, ok: Bool, cancelled: Bool, name: String) {
+        defer { endActivityIfIdle() }
+        guard let i = index(id) else { return }
+        if ok { jobs[i].proxyDone += 1 } else { jobs[i].proxyFailed += 1 }
+        jobs[i].proxyProgress = 0
+        if !ok && !cancelled { message = "Proxy \(name) failed." }
+        if jobs[i].proxyPending == 0, jobs[i].proxyTotal > 0, !cancelled {
+            let label = jobs[i].kind?.suffix ?? jobs[i].camera
+            notify("Proxies \(label) done", "\(jobs[i].proxyDone) proxies in subfolder \(CCPlan.proxyFolder)"
+                   + (jobs[i].proxyFailed > 0 ? ", \(jobs[i].proxyFailed) failed" : ""))
+        }
+    }
+
+    /// Picks slot/folder, or drops a card that holds no media.
+    /// Nothing is ever dropped as "duplicate" here: with Anti-duplicate on, the user decides; with it off, it is copied.
+    private func claim(_ id: UUID, scan s: CCPlan.CardScan, project: URL) -> URL? {
+        guard let i = index(id) else { return nil }
+        jobs[i].camera = s.camera
+        jobs[i].count = s.files.count + s.proxies.count
+        jobs[i].bytes = s.bytes
+        jobs[i].signature = s.signature
+        if s.files.isEmpty {
+            message = "\(jobs[i].volume) holds no \(s.audio ? "WAV files" : "media")."
+            jobs.remove(at: i)
+            flags[id] = nil
+            endActivityIfIdle()
+            return nil
+        }
+        let base: URL
+        switch mode {
+        case .interview:
+            // Several cards of the same camera go into the same folder; files already there are skipped.
+            let k: CCKind = s.audio ? .audio : s.camKind
+            jobs[i].kind = k
+            base = CCPlan.dest(k, project: project, title: cleanTitle)
+        case .footage, .broll:
+            let taken = Set(jobs.filter { $0.id != id && !$0.dest.isEmpty }.map { project.appendingPathComponent($0.dest).path })
+            var t = CCPlan.brollTarget(s, mode: mode, project: project, title: cleanTitle, reserved: reservedNumbers,
+                                       link: linkNumber ?? sessionNumber, taken: taken)
+            if t.allThere {
+                // Card is already complete in a folder: copy into a fresh folder – Anti-duplicate (if on) asks first.
+                t = CCPlan.brollTarget(s, mode: mode, project: project, title: cleanTitle, reserved: reservedNumbers,
+                                       link: linkNumber ?? sessionNumber, taken: taken, resume: false)
+            }
+            if sessionNumber == nil { sessionNumber = t.number }
+            jobs[i].number = t.number
+            base = t.dir
+        }
+        jobs[i].dest = rel(base, project)
+        jobs[i].phase = .copying
+        return base
+    }
+
+    private func showProgress(_ id: UUID, _ done: Int64, _ total: Int64, _ start: Date) {
+        guard let i = index(id), jobs[i].phase == .copying else { return }
+        jobs[i].progress = Double(done) / Double(total)
+        let speed = Double(done) / max(Date().timeIntervalSince(start), 0.1)
+        let left = speed > 0 ? Double(total - done) / speed : 0
+        let eta = left > 90 ? "\(Int(left / 60)) min" : "\(Int(left)) s"
+        jobs[i].speed = "\(fmtBytes(done)) of \(fmtBytes(total)) · \(Int(speed / 1e6)) MB/s · \(eta) left"
+    }
+
+    private func finish(_ id: UUID, vol: URL, result r: CCPlan.Result, cancelled: Bool) {
+        flags[id] = nil
+        defer { endActivityIfIdle(); refreshOverview() }
+        guard let i = index(id) else { return }
+        let name = jobs[i].kind?.suffix ?? jobs[i].dest.split(separator: "/").last.map(String.init) ?? jobs[i].volume
+        if cancelled || !r.failed.isEmpty {
+            jobs[i].phase = .failed
+            jobs[i].note = cancelled ? "cancelled – \(r.ok) files copied" : "\(r.failed.count) failed: \(r.failed.prefix(3).joined(separator: ", "))"
+            message = "\(name) incomplete. Re-insert the card to copy the rest."
+            notify("\(name) incomplete", jobs[i].note)
+            return
+        }
+        jobs[i].phase = .done
+        jobs[i].progress = 1
+        jobs[i].speed = ""
+        jobs[i].note = r.skipped > 0 ? "\(r.ok) copied, \(r.skipped) were already there" : "\(r.ok) files copied and verified"
+        if autoEject {
+            do { try NSWorkspace.shared.unmountAndEjectDevice(at: vol) }
+            catch { message = "\(name) done, but ejecting failed: \(error.localizedDescription)" }
+        }
+        if allDone {
+            armed = false
+            message = "All three cards are in."
+            notify("Done", "\(cleanTitle): Zoom audio, FX3 and FX6 copied.")
+        } else {
+            let next = mode == .interview ? missingKind.map { " – next: \($0.label)" } ?? "" : ""
+            notify("\(name) done", "\(jobs[i].note)\(next)")
+        }
+    }
+
+    private func endActivityIfIdle() {
+        if !busy, proxyPending == 0, let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil }
+    }
+
+    private func notify(_ title: String, _ body: String) {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        let c = UNMutableNotificationContent()
+        c.title = title
+        c.body = body
+        c.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
+    }
+
+    // MARK: Preview data
+
+    /// Empty sample folder for screenshots (in the temp directory).
+    private static func mockProject() -> String {
+        let u = FileManager.default.temporaryDirectory.appendingPathComponent("Sample_Project")
+        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        return u.path
+    }
+
+    private static let mockOverview: [OverviewRow] = [
+        OverviewRow(number: 1, entries: [OverviewEntry(place: "B-Roll", name: "01_FX3_Stadium", files: 212, bytes: 61_000_000_000),
+                                         OverviewEntry(place: "SFX", name: "01_Zoom_Stadium", files: 18, bytes: 2_100_000_000)]),
+        OverviewRow(number: 2, entries: [OverviewEntry(place: "Footage", name: "02_FX6_Lobby", files: 48, bytes: 120_000_000_000)]),
+        OverviewRow(number: nil, entries: [OverviewEntry(place: "Footage", name: "Interview_Max_Cam", files: 9, bytes: 88_000_000_000)]),
+    ]
+
+    static func mock() -> CCState {
+        let s = CCState(mock: true)
+        s.mode = .interview
+        s.title = "Interview Max"
+        s.project = mockProject()
+        s.connected = [Connected(path: "/Volumes/F6_SD", name: "F6_SD", audio: true),
+                       Connected(path: "/Volumes/Untitled", name: "Untitled", audio: false)]
+        s.overview = mockOverview
+        s.jobs = [
+            Job(volume: "F6_SD", volumePath: "/Volumes/F6_SD", kind: .audio, camera: "Zoom", dest: "03_Audio/01_Interview/Interview_Max_Zoom",
+                count: 14, bytes: 3_400_000_000, progress: 0.71, speed: "2.4 GB of 3.4 GB · 92 MB/s · 11 s left", phase: .copying),
+            Job(volume: "Untitled", volumePath: "/Volumes/Untitled", kind: .fx3, camera: "FX3", dest: "02_Footage/01_Footage/Interview_Max_Cam",
+                count: 9, bytes: 88_000_000_000, progress: 0.42, speed: "37 GB of 88 GB · 812 MB/s · 1 min left", phase: .copying),
+        ]
+        s.armed = true
+        return s
+    }
+
+    static func mockSwap() -> CCState {
+        let s = mock()
+        for i in s.jobs.indices { s.jobs[i].phase = .done; s.jobs[i].progress = 1; s.jobs[i].speed = "" }
+        s.jobs[0].note = "14 files copied and verified"
+        s.jobs[1].note = "9 files copied and verified"
+        s.connected = []
+        if CommandLine.arguments.contains("dup") {
+            s.connected = [Connected(path: "/Volumes/FX6_B", name: "FX6_B", audio: false)]
+            s.jobs.append(Job(volume: "FX6_B", volumePath: "/Volumes/FX6_B", kind: .fx6, camera: "FX6", dest: "02_Footage/01_Footage/Interview_Max_Cam",
+                              count: 12, bytes: 96_000_000_000, phase: .waiting, dupCount: 7, dupWhere: "02_Footage/02_B-Roll/02_FX6_Stadium"))
+        }
+        return s
+    }
+
+    static func mockBroll() -> CCState {
+        let s = CCState(mock: true)
+        s.mode = CommandLine.arguments.contains("footage") ? .footage : .broll
+        s.title = "Stadium"
+        s.proxyMode = .card
+        s.project = mockProject()
+        s.overview = mockOverview
+        s.connected = [Connected(path: "/Volumes/FX6_A", name: "FX6_A", audio: false),
+                       Connected(path: "/Volumes/128GB", name: "128GB", audio: false)]
+        s.jobs = [
+            Job(volume: "Untitled", volumePath: "", camera: "FX3", dest: "02_Footage/02_B-Roll/03_FX3_Stadium",
+                count: 212, bytes: 61_000_000_000, phase: .done, number: 3, note: "212 files copied and verified"),
+            Job(volume: "FX6_A", volumePath: "/Volumes/FX6_A", camera: "FX6", dest: "02_Footage/02_B-Roll/03_FX6_Stadium",
+                count: 48, bytes: 120_000_000_000, progress: 0.63, speed: "76 GB of 120 GB · 905 MB/s · 48 s left", phase: .copying, number: 3),
+            Job(volume: "128GB", volumePath: "/Volumes/128GB", camera: "Fuji", dest: "02_Footage/02_B-Roll/03_Fuji_Stadium",
+                count: 431, bytes: 9_800_000_000, progress: 0.18, speed: "1.8 GB of 9.8 GB · 88 MB/s · 1 min left", phase: .copying, number: 3),
+        ]
+        s.sessionNumber = 3
+        s.armed = true
+        return s
+    }
+}
+
+// MARK: - UI
+
+struct CCView: View {
+    @EnvironmentObject var c: CCState
+    @AppStorage(ProxyRender.folderKey) private var proxyFolder = "Proxy"
+    @State private var editFolder = false
+
+    var body: some View {
+        VStack(spacing: 12) {
+            setup
+            connectedStrip
+            ForEach(c.waiting) { decision($0) }
+            CCOverall()
+            HStack(alignment: .top, spacing: 12) {
+                ScrollView {
+                    VStack(spacing: 10) {
+                        if c.mode == .interview {
+                            ForEach(CCKind.allCases) { slotRow($0) }
+                        } else {
+                            if c.jobs.isEmpty { brollHint }
+                            ForEach(c.jobs.reversed()) { jobRow($0) }
+                        }
+                    }
+                    .padding(.bottom, 2)
+                }
+                .scrollIndicators(.never)
+                overviewPanel.frame(width: 250)
+            }
+            bottomBar
+        }
+    }
+
+    private func label(_ t: String) -> some View {
+        Text(t).font(Theme.mono(10, .semibold)).foregroundStyle(Theme.muted).frame(width: 58, alignment: .leading)
+    }
+
+    // MARK: Setup
+
+    private var setup: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Button { c.chooseProject() } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "folder.fill").font(.system(size: 15, weight: .semibold, design: .rounded))
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("PROJECT").font(Theme.mono(9, .semibold)).opacity(0.6)
+                            Text(c.projectURL?.lastPathComponent ?? "Choose project folder …")
+                                .font(Theme.ui(14, .semibold)).lineLimit(1).truncationMode(.middle)
+                        }
+                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold))
+                    }
+                }
+                .buttonStyle(KeyButtonStyle(kind: c.projectURL == nil ? .accent : .plain))
+                .disabled(c.busy)
+                Button("Show in Finder") { c.reveal() }.buttonStyle(KeyButtonStyle(compact: true)).disabled(c.projectURL == nil)
+                Spacer()
+                optionsMenu
+            }
+            HStack(spacing: 8) {
+                label("MODE")
+                ForEach(CCMode.allCases) { m in
+                    Button(m.label) { c.mode = m }
+                        .buttonStyle(KeyButtonStyle(kind: c.mode == m ? .accent : .plain, compact: true))
+                }
+                .disabled(c.armed || c.busy)
+                InsetField(label: c.mode == .interview ? "Title, e.g. Interview Max" : "Title (optional), e.g. Stadium", text: $c.title)
+                    .disabled(c.armed)
+            }
+            if c.mode.numbered { numberRow }
+        }
+        .plate(14)
+    }
+
+    /// All switches in one menu so the page stays calm.
+    private var optionsMenu: some View {
+        Menu {
+            Toggle("Anti-duplicate check", isOn: $c.antiDuplicate)
+            Toggle("Eject when done", isOn: $c.autoEject)
+            Divider()
+            Picker("Proxies", selection: $c.proxyMode) {
+                ForEach(CCProxy.allCases) { m in
+                    Text(m == .render && !ProxyRender.available ? "\(m.label) – needs ffmpeg" : m.label).tag(m)
+                }
+            }
+            .disabled(c.armed)
+            Button("Proxy folder name: \(CCPlan.proxyFolder) …") { editFolder = true }
+                .disabled(c.proxyMode == .off)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "slider.horizontal.3")
+                Text("Options")
+            }
+        }
+        .menuStyle(.borderlessButton).fixedSize()
+        .buttonStyle(KeyButtonStyle(compact: true))
+        .help(optionsSummary)
+        .popover(isPresented: $editFolder, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Proxy subfolder name").font(Theme.ui(12, .semibold))
+                InsetField(label: "Proxy", text: $proxyFolder).frame(width: 200)
+                Text("Created inside each footage folder.").font(Theme.ui(11)).foregroundStyle(Theme.muted)
+            }
+            .padding(14)
+        }
+    }
+
+    private var optionsSummary: String {
+        let proxies: String = {
+            switch c.proxyMode {
+            case .off: return "no proxies"
+            case .card: return "camera proxies → \(CCPlan.proxyFolder)/"
+            case .render: return ProxyRender.available ? "ProRes proxies → \(CCPlan.proxyFolder)/" : "ffmpeg missing (brew install ffmpeg)"
+            }
+        }()
+        return ["Anti-duplicate " + (c.antiDuplicate ? "on" : "off"), c.autoEject ? "eject" : "don't eject", proxies].joined(separator: " · ")
+    }
+
+    /// Link: new folders get the number of an existing Footage/B-Roll/audio folder.
+    private var numberRow: some View {
+        let groups = c.groups
+        return HStack(spacing: 8) {
+            label("NUMBER")
+            Button("New") { c.linkNumber = nil }
+                .buttonStyle(KeyButtonStyle(kind: c.linkNumber == nil ? .accent : .plain, compact: true))
+            Menu {
+                if groups.isEmpty { Text("No numbered folders yet") }
+                ForEach(groups) { g in
+                    Button("\(g.name)  ·  \(g.place)") { c.linkNumber = g.number }
+                }
+            } label: {
+                Text(c.linkNumber.map { String(format: "Link to no. %02d", $0) } ?? "Link to existing …")
+            }
+            .menuStyle(.borderlessButton).fixedSize()
+            .buttonStyle(KeyButtonStyle(kind: c.linkNumber != nil ? .accent : .plain, compact: true))
+            Spacer()
+            Text(numberHint(groups)).font(Theme.mono(10)).foregroundStyle(Theme.muted).lineLimit(1).truncationMode(.middle)
+        }
+        .disabled(c.armed)
+    }
+
+    private func numberHint(_ groups: [CCPlan.Group]) -> String {
+        guard let n = c.linkNumber else {
+            return c.sessionNumber.map { String(format: "this run: no. %02d – audio gets the same", $0) }
+                ?? "next free number · all cards of one run share it"
+        }
+        let names = groups.filter { $0.number == n }.map(\.name)
+        return names.isEmpty ? "" : "belongs to " + names.joined(separator: ", ")
+    }
+
+    // MARK: Connected cards
+
+    private var connectedStrip: some View {
+        HStack(spacing: 8) {
+            label("CARDS")
+            if c.connected.isEmpty {
+                Text("No card connected").font(Theme.ui(12)).foregroundStyle(Theme.muted)
+            }
+            ForEach(c.connected) { card in
+                HStack(spacing: 6) {
+                    Image(systemName: card.audio ? "waveform" : "sdcard.fill").font(.system(size: 10, weight: .semibold))
+                    Text(card.name).font(Theme.ui(12, .semibold))
+                    Text(c.status(of: card)).font(Theme.mono(10)).foregroundStyle(Theme.muted)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Capsule().fill(Theme.key))
+                .overlay(Capsule().strokeBorder(Theme.plateEdge, lineWidth: 1))
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+    }
+
+    // MARK: Duplicate decision (always visible, never inside the scroll view)
+
+    private func decision(_ j: CCState.Job) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 16, weight: .bold))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(j.volume): \(j.dupCount) of \(j.count) clips are already in the project")
+                        .font(Theme.ui(14, .semibold))
+                    Text("in \(j.dupWhere) · target: \(j.dest)")
+                        .font(Theme.mono(11)).foregroundStyle(Theme.muted).lineLimit(2).truncationMode(.middle)
+                }
+            }
+            HStack(spacing: 8) {
+                Button("Copy new clips only") { c.answerDuplicates(j.id, .onlyNew) }
+                    .buttonStyle(KeyButtonStyle(kind: .accent, compact: true))
+                Button("Copy everything anyway") { c.answerDuplicates(j.id, .all) }
+                    .buttonStyle(KeyButtonStyle(compact: true))
+                Button("Skip card") { c.answerDuplicates(j.id, .skip) }
+                    .buttonStyle(KeyButtonStyle(compact: true))
+                Spacer()
+            }
+        }
+        .plate(14)
+    }
+
+    // MARK: Rows
+
+    private func slotRow(_ k: CCKind) -> some View {
+        let j = c.slot(k)
+        let phase = j?.phase
+        let isNext = c.armed && c.missingKind == k
+        return row(symbol: phase == .done ? "checkmark" : k.symbol, title: k.label, chip: j?.volume,
+                   next: isNext, status: j.map(status) ?? "waiting", failed: phase == .failed,
+                   dest: c.destText(k), job: j)
+            .opacity(j == nil && !isNext ? 0.6 : 1)
+    }
+
+    private func jobRow(_ j: CCState.Job) -> some View {
+        row(symbol: j.phase == .done ? "checkmark" : (j.camera == "Zoom" ? "waveform" : "video.fill"),
+            title: j.camera.isEmpty ? "Reading card …" : j.camera, chip: j.volume, next: false,
+            status: status(j), failed: j.phase == .failed, dest: j.dest.isEmpty ? "…" : j.dest, job: j)
+    }
+
+    private var brollHint: some View {
+        HStack(spacing: 14) {
+            KeyIcon(symbol: "square.stack.3d.down.right.fill", size: 40)
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Insert cards – each gets its own folder").font(Theme.ui(14, .semibold))
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.turn.down.right").font(.system(size: 10, weight: .semibold, design: .rounded))
+                    Text(c.nextBrollText)
+                }
+                .font(Theme.mono(11)).lineLimit(1).truncationMode(.head)
+            }
+            Spacer()
+        }
+        .plate(14)
+    }
+
+    private func row(symbol: String, title: String, chip: String?, next: Bool, status: String, failed: Bool,
+                     dest: String, job: CCState.Job?) -> some View {
+        HStack(spacing: 14) {
+            KeyIcon(symbol: symbol, size: 40)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text(title).font(Theme.ui(14, .semibold))
+                    if let chip, !chip.isEmpty { Chip(text: chip) }
+                    if next { Chip(text: "insert now", accent: true) }
+                    Spacer()
+                    Text(status).font(Theme.mono(11)).foregroundStyle(failed ? Theme.accent : Theme.muted)
+                }
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.turn.down.right").font(.system(size: 10, weight: .semibold, design: .rounded))
+                    Text(dest)
+                }
+                .font(Theme.mono(11)).lineLimit(1).truncationMode(.head)
+                if let j = job, j.phase == .waiting {
+                    Text("Waiting for your decision above").font(Theme.ui(12, .semibold))
+                } else if let j = job, j.phase == .copying {
+                    KeyProgress(value: j.progress, segments: 24)
+                    if !j.speed.isEmpty { Text(j.speed).font(Theme.mono(10)).foregroundStyle(Theme.muted) }
+                } else if let j = job, !j.note.isEmpty {
+                    Text(j.note).font(Theme.ui(12)).foregroundStyle(Theme.muted)
+                }
+                if let j = job, j.proxyTotal > 0, j.phase != .reading {
+                    proxyLine(j)
+                }
+            }
+        }
+        .plate(14)
+    }
+
+    private func proxyLine(_ j: CCState.Job) -> some View {
+        let running = j.proxyPending > 0
+        let fraction = (Double(j.proxyDone + j.proxyFailed) + (running ? j.proxyProgress : 0)) / Double(max(1, j.proxyTotal))
+        return HStack(spacing: 8) {
+            Image(systemName: running ? "gearshape.2.fill" : "checkmark")
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
+            Text("Proxies \(j.proxyDone)/\(j.proxyTotal)" + (j.proxyFailed > 0 ? " · \(j.proxyFailed) failed" : "")
+                 + (running ? "" : " · done"))
+                .font(Theme.mono(10))
+            if running { KeyProgress(value: fraction, segments: 16).frame(maxWidth: 180) }
+        }
+        .foregroundStyle(j.proxyFailed > 0 ? Theme.accent : Theme.muted)
+    }
+
+    private func status(_ j: CCState.Job) -> String {
+        switch j.phase {
+        case .reading: return "reading …"
+        case .waiting: return "duplicates?"
+        case .copying: return "\(j.count) files · \(fmtBytes(j.bytes))"
+        case .done: return "done · \(fmtBytes(j.bytes))"
+        case .failed: return "incomplete"
+        }
+    }
+
+    // MARK: Project overview
+
+    private var overviewPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("IN PROJECT").font(Theme.mono(10, .semibold)).foregroundStyle(Theme.muted)
+                Spacer()
+                if c.overviewLoading { ProgressView().controlSize(.mini) }
+                Button { c.refreshOverview() } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.plain).foregroundStyle(Theme.muted).help("Reload")
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if c.overview.isEmpty {
+                        Text(c.projectURL == nil ? "No project chosen" : "Nothing copied yet")
+                            .font(Theme.ui(12)).foregroundStyle(Theme.muted)
+                    }
+                    ForEach(c.overview) { r in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(r.number.map { String(format: "No. %02d", $0) } ?? "Unnumbered")
+                                .font(Theme.mono(11, .semibold))
+                                .foregroundStyle(r.number != nil && r.number == (c.linkNumber ?? c.sessionNumber) ? Theme.accent : Theme.ink)
+                            ForEach(r.entries) { e in
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(e.name).font(Theme.ui(12)).lineLimit(1).truncationMode(.middle)
+                                    Text("\(e.place) · \(e.files) files · \(fmtBytes(e.bytes))")
+                                        .font(Theme.mono(9)).foregroundStyle(Theme.muted)
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollIndicators(.never)
+        }
+        .plate(14)
+    }
+
+    // MARK: Bottom bar
+
+    private var bottomBar: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(hint).font(Theme.ui(12)).foregroundStyle(Theme.muted).lineLimit(2)
+                Spacer()
+                if c.busy || c.proxyPending > 0 {
+                    Button("Cancel all") { c.cancel() }.buttonStyle(KeyButtonStyle())
+                } else {
+                    Button("Reset") { c.reset() }.buttonStyle(KeyButtonStyle()).disabled(c.jobs.isEmpty)
+                }
+                Button(c.armed ? "Stop" : "Start") { c.armed.toggle() }
+                    .buttonStyle(KeyButtonStyle(kind: c.armed ? .plain : .accent, wide: true))
+                    .disabled(!c.armed && (!c.canArm || c.allDone))
+                    .keyboardShortcut(.return, modifiers: .command)
+            }
+            if let m = c.message { Text(m).font(Theme.ui(12)).foregroundStyle(Theme.ink) }
+        }
+        .plate(14)
+    }
+
+    private var hint: String {
+        if c.projectURL == nil { return "Choose a project folder." }
+        if c.mode == .interview && c.cleanTitle.isEmpty { return "Enter a title – folder names are built from it." }
+        if c.allDone { return "Done. Reset for the next shoot." }
+        if !c.waiting.isEmpty { return "A card is waiting for your decision." }
+        if c.busy { return "Don't pull cards while copying. More cards can go in in parallel." }
+        if c.proxyPending > 0 { return "Proxies are rendered from the copies – cards can already come out." }
+        if c.armed { return "Ready – insert cards, several at once is fine. Copying starts immediately." }
+        return "Press Start. Cards already inserted are copied too. Nothing is ever deleted from the cards."
+    }
+}
+
+/// Overall progress. When a card is done and the next one can go in, the panel turns calm green
+/// until the new card is inserted – then copying starts at once.
+struct CCOverall: View {
+    @EnvironmentObject var c: CCState
+    static let cells = 12
+    /// Only set by `--snapshot` (used to be a blink frame); has no effect anymore.
+    static var snapshotTick: Int?
+    /// Calm green: "next card can go in".
+    static let go = Color(hex: 0x22B455)
+
+    var body: some View { content(ready: c.swapReady) }
+
+    private struct Seg: Identifiable { let id: String; let label: String; let phase: CCState.Phase?; let progress: Double; let next: Bool }
+
+    private var segments: [Seg] {
+        if c.mode == .interview {
+            return CCKind.allCases.map { k in
+                let j = c.slot(k)
+                return Seg(id: k.rawValue, label: k.suffix, phase: j?.phase, progress: j?.progress ?? 0, next: c.missingKind == k)
+            }
+        }
+        // Footage/B-Roll: the latest cards plus an empty field for the next one
+        let js = c.jobs.suffix(5).map { j in
+            Seg(id: j.id.uuidString, label: j.number.map { String(format: "%02d %@", $0, j.camera) } ?? j.camera,
+                phase: j.phase, progress: j.progress, next: false)
+        }
+        return js + [Seg(id: "next", label: "NEXT", phase: nil, progress: 0, next: true)]
+    }
+
+    private func content(ready: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                if ready { Image(systemName: "arrow.down.to.line.circle.fill").font(.system(size: 18, weight: .bold)) }
+                Text(title).font(Theme.ui(ready ? 20 : 16, .heavy))
+                Text(subtitle).font(Theme.mono(12)).opacity(0.8)
+                Spacer()
+                Text(c.mode == .interview ? "\(c.doneCount)/\(CCKind.allCases.count)" : "\(c.doneCount) done")
+                    .font(Theme.mono(13, .semibold))
+            }
+            HStack(spacing: 10) {
+                ForEach(segments) { s in
+                    VStack(alignment: .leading, spacing: 5) {
+                        cells(s, ready: ready).frame(height: 16, alignment: .bottom)
+                        Text(s.label.uppercased()).font(Theme.mono(9, .semibold)).opacity(0.75).lineLimit(1)
+                    }
+                }
+            }
+        }
+        .foregroundStyle(ready ? Color.white : Theme.ink)
+        .padding(14)
+        .background(panelShape.fill(ready ? Self.go : Theme.plate))
+        .overlay(panelShape.strokeBorder(ready ? Self.go : Theme.plateEdge, lineWidth: 1))
+        .overlay { if Look.hud { CornerBrackets().stroke((ready ? Self.go : Theme.accent).opacity(0.75), lineWidth: 1.5) } }
+        .animation(.easeInOut(duration: 0.3), value: ready)
+    }
+
+    private var panelShape: AnyInsettableShape {
+        Look.hud ? AnyInsettableShape(Rectangle()) : AnyInsettableShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    /// Done = all cells on, while copying up to the progress. The next card's field gets a white outline.
+    private func cells(_ s: Seg, ready: Bool) -> some View {
+        HStack(spacing: 3) {
+            ForEach(0..<Self.cells, id: \.self) { i in
+                let on: Bool = {
+                    switch s.phase {
+                    case .done: return true
+                    case .copying: return Double(i) < s.progress * Double(Self.cells)
+                    default: return false
+                    }
+                }()
+                let shape = RoundedRectangle(cornerRadius: Look.hud ? 0 : 2.5, style: .continuous)
+                let fill: Color = ready ? (on ? .white : .white.opacity(0.15)) : (on ? Theme.accent : Theme.key)
+                shape.fill(fill)
+                    .overlay(shape.strokeBorder(ready ? Color.white.opacity(s.next ? 0.9 : 0.3) : Theme.plateEdge,
+                                                lineWidth: on ? 0 : (ready && s.next ? 1.5 : 1)))
+                    .shadow(color: on && Look.hud && !ready ? Theme.accent.opacity(0.7) : .clear, radius: 3)
+            }
+        }
+    }
+
+    private var title: String {
+        if c.allDone { return "Done" }
+        if c.swapReady { return "Next card in" }
+        if c.jobs.contains(where: { $0.phase == .waiting }) { return "Possible duplicates – please decide" }
+        let copying = c.active.filter { $0.phase == .copying }
+        if !copying.isEmpty {
+            let names = copying.map { $0.kind?.suffix ?? $0.camera }.joined(separator: " + ")
+            let p = copying.reduce(0.0) { $0 + $1.progress * Double($1.bytes) } / max(1, Double(copying.reduce(0) { $0 + $1.bytes }))
+            return "Copying \(names) · \(Int(p * 100)) %"
+        }
+        if c.busy { return "Reading card …" }
+        if c.armed { return "Insert card" }
+        return "Ready"
+    }
+
+    private var subtitle: String {
+        if c.allDone { return c.cleanTitle }
+        if c.mode == .interview, c.armed, let k = c.missingKind { return "missing: \(k.label)" }
+        if c.mode.numbered, c.armed { return "next card → new folder" + proxyTail }
+        if c.proxyPending > 0 { return "Proxies \(c.proxyDone)/\(c.proxyTotal)" }
+        return ""
+    }
+
+    private var proxyTail: String {
+        c.proxyPending > 0 ? " · Proxies \(c.proxyDone)/\(c.proxyTotal)" : ""
+    }
+}
+
+/// Type-erased shape so glass (rounded) and HUD (square) share the same fill.
+struct AnyInsettableShape: InsettableShape {
+    private let _path: @Sendable (CGRect) -> Path
+    private let _inset: @Sendable (CGFloat) -> AnyInsettableShape
+    init<S: InsettableShape>(_ s: S) where S: Sendable {
+        _path = { s.path(in: $0) }
+        _inset = { AnyInsettableShape(s.inset(by: $0)) }
+    }
+    func path(in rect: CGRect) -> Path { _path(rect) }
+    func inset(by amount: CGFloat) -> AnyInsettableShape { _inset(amount) }
+}
