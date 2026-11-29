@@ -1702,7 +1702,7 @@ struct CCView: View {
     }
 }
 
-/// Overall progress. When a card is done and the next one can go in, the panel turns calm green
+/// Overall progress. Each finished card turns its bar green; when the next card can go in, the panel gets a green outline
 /// until the new card is inserted – then copying starts at once.
 struct CCOverall: View {
     @EnvironmentObject var c: CCState
@@ -1734,7 +1734,7 @@ struct CCOverall: View {
     private func content(ready: Bool) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                if ready { Image(systemName: "arrow.down.to.line.circle.fill").font(.system(size: 18, weight: .bold)) }
+                if ready { Image(systemName: "arrow.down.to.line.circle.fill").font(.system(size: 18, weight: .bold)).foregroundStyle(Self.go) }
                 Text(title).font(Theme.ui(ready ? 20 : 16, .heavy))
                 Text(subtitle).font(Theme.mono(12)).opacity(0.8)
                 Spacer()
@@ -1750,10 +1750,10 @@ struct CCOverall: View {
                 }
             }
         }
-        .foregroundStyle(ready ? Color.white : Theme.ink)
+        .foregroundStyle(Theme.ink)
         .padding(14)
-        .background(panelShape.fill(ready ? Self.go : Theme.plate))
-        .overlay(panelShape.strokeBorder(ready ? Self.go : Theme.plateEdge, lineWidth: 1))
+        .background(panelShape.fill(Theme.plate))
+        .overlay(panelShape.strokeBorder(ready ? Self.go : Theme.plateEdge, lineWidth: ready ? 2 : 1))
         .animation(.easeInOut(duration: 0.3), value: ready)
     }
 
@@ -1761,7 +1761,7 @@ struct CCOverall: View {
         AnyInsettableShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    /// Done = all cells on, while copying up to the progress. The next card's field gets a white outline.
+    /// Done = all cells green, while copying up to the progress. The next card's field gets a green outline.
     private func cells(_ s: Seg, ready: Bool) -> some View {
         HStack(spacing: 3) {
             ForEach(0..<Self.cells, id: \.self) { i in
@@ -1773,9 +1773,10 @@ struct CCOverall: View {
                     }
                 }()
                 let shape = RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                let fill: Color = ready ? (on ? .white : .white.opacity(0.15)) : (on ? Theme.accent : Theme.key)
+                // A finished card turns its own bar green; the next slot gets a green outline when it can go in.
+                let fill: Color = on ? (s.phase == .done ? Self.go : Theme.accent) : Theme.key
                 shape.fill(fill)
-                    .overlay(shape.strokeBorder(ready ? Color.white.opacity(s.next ? 0.9 : 0.3) : Theme.plateEdge,
+                    .overlay(shape.strokeBorder(ready && s.next ? Self.go : Theme.plateEdge,
                                                 lineWidth: on ? 0 : (ready && s.next ? 1.5 : 1)))
             }
         }
