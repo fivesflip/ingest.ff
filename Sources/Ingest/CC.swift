@@ -151,11 +151,45 @@ enum CCPlan {
 
     struct Group: Identifiable, Hashable { let number: Int; let name: String; let place: String; var id: String { place + name } }
 
+    /// One entry per number: all folders sharing it (cameras, audio) summarized as one topic.
+    struct Topic: Identifiable {
+        let number: Int
+        let titles: [String]     // e.g. ["Stadium"]
+        let sources: [String]    // e.g. ["FX3", "FX6", "Zoom"]
+        let places: [String]     // e.g. ["B-Roll", "SFX"]
+        var id: Int { number }
+        var menuTitle: String {
+            let t = titles.isEmpty ? "untitled" : titles.joined(separator: " / ")
+            return String(format: "%02d  ", number) + t + "   —   " + sources.joined(separator: ", ") + "  (" + places.joined(separator: ", ") + ")"
+        }
+    }
+
+    /// Groups folders by number, newest number first. "03_FX6-B_Stadium" → camera "FX6", title "Stadium".
+    static func topics(_ groups: [Group]) -> [Topic] {
+        func uniq(_ a: [String]) -> [String] { a.reduce(into: []) { if !$0.contains($1) { $0.append($1) } } }
+        return Dictionary(grouping: groups, by: \.number).map { n, gs in
+            var titles: [String] = [], sources: [String] = []
+            for g in gs {
+                var parts = g.name.split(separator: "_").map(String.init)
+                if !parts.isEmpty { parts.removeFirst() }                       // number
+                if let cam = parts.first {
+                    sources.append(cam.replacingOccurrences(of: "-[A-Z]$", with: "", options: .regularExpression))
+                    parts.removeFirst()
+                }
+                let t = parts.joined(separator: " ")
+                if !t.isEmpty { titles.append(t) }
+            }
+            return Topic(number: n, titles: uniq(titles), sources: uniq(sources), places: uniq(gs.map(\.place)))
+        }
+        .sorted { $0.number > $1.number }
+    }
+
     /// All numbered folders in Footage, B-Roll and audio (for "Link to existing …").
     static func numberedGroups(project: URL) -> [Group] {
         numberPool(project: project).flatMap { parent in
             subdirs(parent).compactMap { d in
-                number(d.lastPathComponent).map { Group(number: $0, name: d.lastPathComponent, place: parent.lastPathComponent) }
+                number(d.lastPathComponent).map { Group(number: $0, name: d.lastPathComponent,
+                                                place: parent.lastPathComponent.replacingOccurrences(of: "^\\d+_", with: "", options: .regularExpression)) }
             }
         }
         .sorted { ($0.number, $0.place) < ($1.number, $1.place) }
@@ -1243,9 +1277,10 @@ struct CCView: View {
             Button("New") { c.linkNumber = nil }
                 .buttonStyle(KeyButtonStyle(kind: c.linkNumber == nil ? .accent : .plain, compact: true))
             Menu {
-                if groups.isEmpty { Text("No numbered folders yet") }
-                ForEach(groups) { g in
-                    Button("\(g.name)  ·  \(g.place)") { c.linkNumber = g.number }
+                let topics = CCPlan.topics(groups)
+                if topics.isEmpty { Text("No numbered folders yet") }
+                ForEach(topics) { t in
+                    Button(t.menuTitle) { c.linkNumber = t.number }
                 }
             } label: {
                 Text(c.linkNumber.map { String(format: "Link to no. %02d", $0) } ?? "Link to existing …")
@@ -1263,8 +1298,8 @@ struct CCView: View {
             return c.sessionNumber.map { String(format: "this run: no. %02d – audio gets the same", $0) }
                 ?? "next free number · all cards of one run share it"
         }
-        let names = groups.filter { $0.number == n }.map(\.name)
-        return names.isEmpty ? "" : "belongs to " + names.joined(separator: ", ")
+        guard let t = CCPlan.topics(groups).first(where: { $0.number == n }) else { return "" }
+        return "joins " + (t.titles.isEmpty ? "untitled" : t.titles.joined(separator: " / ")) + " · has " + t.sources.joined(separator: ", ")
     }
 
     // MARK: Connected cards
