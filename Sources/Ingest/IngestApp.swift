@@ -63,7 +63,6 @@ struct IngestApp: App {
 @MainActor
 enum Snapshot {
     static func render(to path: String, dark: Bool, empty: Bool, compact: Bool, two: Bool, mirror: Bool, cc: Bool) {
-        Look.hud = CommandLine.arguments.contains("hud")
         CCOverall.snapshotTick = CommandLine.arguments.first { $0.hasPrefix("tick=") }.flatMap { Int($0.dropFirst(5)) }
         let s = AppState.mock()
         if empty { s.card = nil; s.groups = []; s.phase = .idle }

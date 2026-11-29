@@ -7,7 +7,6 @@ struct ContentView: View {
     @AppStorage(AppState.renderKey) private var renderProxies = false
     @AppStorage(ProxyRender.folderKey) private var proxyFolder = "Proxy"
     @State var page: Page = Page(rawValue: UserDefaults.standard.string(forKey: Page.startKey) ?? "") ?? .ingest
-    @AppStorage("look.hud") private var hud = false
 
     enum Page: String, CaseIterable, Identifiable {
         case ingest, compact, mirror, cc
@@ -54,8 +53,6 @@ struct ContentView: View {
         .padding(.horizontal, 18).padding(.bottom, 18).padding(.top, 4)
         .frame(minWidth: 780, minHeight: 600)
         .background(AppBackground().ignoresSafeArea())
-        .preferredColorScheme(Look.hud ? .dark : nil)
-        .id(hud)
         .foregroundStyle(Theme.ink)
         .onAppear { s.openMain = { openWindow(id: "main") } }
         .confirmationDialog("Move \(s.clearCount) files on the card to the Trash?", isPresented: $confirmClear) {
@@ -75,11 +72,7 @@ struct ContentView: View {
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             LED(color: ledColor).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
-if Look.hud {
-            Text("INGEST").font(.system(size: 19, weight: .light)).tracking(7)
-} else {
             Text("ingest").font(Theme.ui(22, .bold))
-}
             Text("v0.5").font(Theme.mono(10)).foregroundStyle(Theme.muted)
             Spacer()
             HStack(spacing: 6) {
@@ -99,13 +92,6 @@ if Look.hud {
                 Text(s.indexStatus).font(Theme.mono(11))
             }
             .foregroundStyle(Theme.muted)
-            Toggle(isOn: Binding(get: { hud }, set: { Look.hud = $0; hud = $0 })) {
-                Text("HUD").font(Theme.mono(10, .semibold)).foregroundStyle(Theme.muted)
-            }
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .tint(Theme.accent)
-            .help("Switch between glass and HUD look")
         }
         .padding(.horizontal, 4)
     }
@@ -298,49 +284,19 @@ struct KeyIcon: View {
     var symbol: String
     var size: CGFloat
     var body: some View {
-if Look.hud {
-        // HUD: symbol inside a ring with a fine scale
-        ZStack {
-            Circle().stroke(Theme.accent.opacity(0.18), lineWidth: 1)
-            Circle().inset(by: size * 0.08)
-                .stroke(Theme.accent.opacity(0.55), style: StrokeStyle(lineWidth: size * 0.05, dash: [1, size * 0.09]))
-            Circle().inset(by: size * 0.02).trim(from: 0.05, to: 0.32)
-                .stroke(Theme.accent, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-            Image(systemName: symbol)
-                .font(.system(size: size * 0.32, weight: .regular))
-                .foregroundStyle(Theme.accent)
-                .shadow(color: Theme.accent.opacity(0.6), radius: 5)
-        }
-        .frame(width: size, height: size)
-} else {
         let shape = RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
         Image(systemName: symbol)
             .font(.system(size: size * 0.4, weight: .semibold, design: .rounded))
             .foregroundStyle(Theme.ink)
             .frame(width: size, height: size)
             .modifier(IconSurface(shape: shape, size: size))
-}
     }
 }
 
-/// Window background; in HUD mode with a fine grid and a soft glow from the top.
+/// Window background.
 struct AppBackground: View {
     var body: some View {
-if Look.hud {
-        ZStack {
-            Theme.bg
-            RadialGradient(colors: [Theme.accent.opacity(0.10), .clear], center: .top, startRadius: 0, endRadius: 520)
-            Canvas { ctx, size in
-                var p = Path()
-                let step: CGFloat = 28
-                for x in stride(from: 0, through: size.width, by: step) { p.move(to: CGPoint(x: x, y: 0)); p.addLine(to: CGPoint(x: x, y: size.height)) }
-                for y in stride(from: 0, through: size.height, by: step) { p.move(to: CGPoint(x: 0, y: y)); p.addLine(to: CGPoint(x: size.width, y: y)) }
-                ctx.stroke(p, with: .color(Theme.accent.opacity(0.035)), lineWidth: 1)
-            }
-        }
-} else {
         Theme.bg
-}
     }
 }
 

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds ingest.ff.app into build/. Glass and HUD look are both included and switched inside the app.
+# Builds ingest.ff.app into build/.
 # Install: `./build.sh --install` copies it to ~/Applications – or to the folder named in a local
 # `.install-dir` file (not committed), e.g.: echo "$HOME/Desktop/My Apps" > .install-dir
 set -e

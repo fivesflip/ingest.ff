@@ -214,8 +214,8 @@ final class CameraDetector {
             return ((0x30...0x39).contains(n) ? "Action \(Character(UnicodeScalar(n)))" : "Action", false)
         }
         let patterns: [(String, String, Bool)] = [("O4P", "O4", true), ("DJI O4", "O4", true), ("DJI O3", "O3", true),
-                                                  ("Avata", "Avata", true), ("Mavic", "Drohne", false),
-                                                  ("DJI Mini", "Drohne", false), ("DJI Air", "Drohne", false)]
+                                                  ("Avata", "Avata", true), ("Mavic", "Drone", false),
+                                                  ("DJI Mini", "Drone", false), ("DJI Air", "Drone", false)]
         for (p, cam, fpv) in patterns where moov.range(of: Data(p.utf8)) != nil { return (cam, fpv) }
         return ("DJI", false)
     }
@@ -300,7 +300,7 @@ enum LibraryIndex {
 }
 
 enum FinderTags {
-    static let colors = ["FPV": 7, "FPV?": 5, "Drohne": 4, "FX30": 3, "Fuji": 2]
+    static let colors = ["FPV": 7, "FPV?": 5, "Drone": 4, "FX30": 3, "Fuji": 2]
     private static let attr = "com.apple.metadata:_kMDItemUserTags"
 
     static func add(_ tags: [String], to url: URL) {

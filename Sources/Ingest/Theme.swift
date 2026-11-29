@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-// Two looks, switchable at runtime: standard (black and white, glass) and a dark, calm HUD.
+// Look: black and white, glass buttons (Liquid Glass on macOS 26).
 
 extension Color {
     init(hex: UInt32) {
@@ -18,22 +18,17 @@ extension Color {
     }
 }
 
-/// Which look is active. Read from settings at launch and set by the toggle at the top.
-enum Look {
-    static var hud = UserDefaults.standard.bool(forKey: "look.hud")
-}
-
 enum Theme {
-    static var bg: Color { Look.hud ? Color(hex: 0x03070A) : Color.dyn(0xF1F1F0, 0x0D0D0D) }
-    static var plate: Color { Look.hud ? Color(hex: 0x07111A) : Color.dyn(0xFFFFFF, 0x181818) }
-    static var plateEdge: Color { Look.hud ? Color(hex: 0x15303C) : Color.dyn(0xE3E3E1, 0x2A2A2A) }
-    static var well: Color { Look.hud ? Color(hex: 0x040B10) : Color.dyn(0xF4F4F3, 0x101010) }
-    static var key: Color { Look.hud ? Color(hex: 0x0A1820) : Color.dyn(0xFFFFFF, 0x242424) }
-    static var ink: Color { Look.hud ? Color(hex: 0xCDEFFB) : Color.dyn(0x111111, 0xF2F2F2) }
-    static var muted: Color { Look.hud ? Color(hex: 0x5A7C89) : Color.dyn(0x8A8A88, 0x7C7C7C) }
-    static var accent: Color { Look.hud ? Color(hex: 0x3CCBF4) : Color.dyn(0x161616, 0xF2F2F2) }
-    static var accentInk: Color { Look.hud ? accent : Color.dyn(0xFFFFFF, 0x111111) }
-    static var ok: Color { Look.hud ? accent : ink }
+    static var bg: Color { Color.dyn(0xF1F1F0, 0x0D0D0D) }
+    static var plate: Color { Color.dyn(0xFFFFFF, 0x181818) }
+    static var plateEdge: Color { Color.dyn(0xE3E3E1, 0x2A2A2A) }
+    static var well: Color { Color.dyn(0xF4F4F3, 0x101010) }
+    static var key: Color { Color.dyn(0xFFFFFF, 0x242424) }
+    static var ink: Color { Color.dyn(0x111111, 0xF2F2F2) }
+    static var muted: Color { Color.dyn(0x8A8A88, 0x7C7C7C) }
+    static var accent: Color { Color.dyn(0x161616, 0xF2F2F2) }
+    static var accentInk: Color { Color.dyn(0xFFFFFF, 0x111111) }
+    static var ok: Color { ink }
 
     static let keyTop = Color.dyn(0xFFFFFF, 0x3D3D3D)
     static let keyBottom = Color.dyn(0xEFEFED, 0x262626)
@@ -45,42 +40,11 @@ enum Theme {
     static let accentRimBottom = Color.dyn(0x000000, 0x9E9E9E)
 
     static func ui(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
-        Look.hud ? .system(size: size, weight: weight == .bold ? .semibold : weight, design: .default)
-                 : .system(size: size, weight: weight, design: .rounded)
+        .system(size: size, weight: weight, design: .rounded)
     }
 
     static func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight, design: .monospaced)
-    }
-}
-
-/// Rectangle with chamfered corners top left and bottom right – the HUD shape.
-struct Chamfer: Shape {
-    var cut: CGFloat = 6
-    func path(in r: CGRect) -> Path {
-        var p = Path()
-        p.move(to: CGPoint(x: r.minX + cut, y: r.minY))
-        p.addLine(to: CGPoint(x: r.maxX, y: r.minY))
-        p.addLine(to: CGPoint(x: r.maxX, y: r.maxY - cut))
-        p.addLine(to: CGPoint(x: r.maxX - cut, y: r.maxY))
-        p.addLine(to: CGPoint(x: r.minX, y: r.maxY))
-        p.addLine(to: CGPoint(x: r.minX, y: r.minY + cut))
-        p.closeSubpath()
-        return p
-    }
-}
-
-/// Small brackets at the four corners of a surface.
-struct CornerBrackets: Shape {
-    var len: CGFloat = 10
-    func path(in r: CGRect) -> Path {
-        var p = Path()
-        for (x, y, dx, dy) in [(r.minX, r.minY, 1.0, 1.0), (r.maxX, r.minY, -1.0, 1.0), (r.minX, r.maxY, 1.0, -1.0), (r.maxX, r.maxY, -1.0, -1.0)] {
-            p.move(to: CGPoint(x: x + dx * len, y: y))
-            p.addLine(to: CGPoint(x: x, y: y))
-            p.addLine(to: CGPoint(x: x, y: y + dy * len))
-        }
-        return p
     }
 }
 
@@ -108,32 +72,7 @@ private struct KeyBody: View {
     @State private var hover = false
 
     var body: some View {
-        if Look.hud { hud } else if #available(macOS 26, *) { glass } else { classic }
-    }
-
-    /// HUD: thin outline, chamfered corners, a short glow when pressed.
-    private var hud: some View {
-        let down = configuration.isPressed
-        let lifted = hover && !down
-        let acc = kind == .accent
-        let shape = Chamfer(cut: compact ? 4 : 7)
-        return configuration.label
-            .font(Theme.mono(compact ? 11 : 12, .semibold))
-            .textCase(.uppercase)
-            .tracking(1.1)
-            .foregroundStyle(acc ? Theme.accent : Theme.ink)
-            .padding(.horizontal, compact ? 7 : (wide ? 22 : 14))
-            .padding(.vertical, compact ? 6 : 9)
-            .frame(minHeight: compact ? 28 : 34)
-            .background(shape.fill(Theme.accent.opacity(down ? 0.32 : (acc ? (lifted ? 0.2 : 0.13) : (lifted ? 0.07 : 0.02)))))
-            .overlay(shape.stroke(Theme.accent.opacity(acc || lifted ? 0.9 : 0.32), lineWidth: 1))
-            .shadow(color: Theme.accent.opacity(down ? 0.8 : (acc ? 0.35 : (lifted ? 0.2 : 0))), radius: down ? 12 : 6)
-            .scaleEffect(down ? 0.965 : 1)
-            .opacity(enabled ? 1 : 0.35)
-            .animation(.easeOut(duration: 0.1), value: down)
-            .animation(.easeOut(duration: 0.18), value: lifted)
-            .onHover { hover = $0 && enabled }
-            .contentShape(shape)
+        if #available(macOS 26, *) { glass } else { classic }
     }
 
     /// Real Liquid Glass (macOS 26) plus custom springiness: press in when pressed, lift on hover.
@@ -206,18 +145,10 @@ struct KeySurface<S: InsettableShape>: View {
 struct Plate: ViewModifier {
     var padding: CGFloat = 16
     func body(content: Content) -> some View {
-if Look.hud {
-        content
-            .padding(padding)
-            .background(Rectangle().fill(Theme.plate.opacity(0.85)))
-            .overlay(Rectangle().strokeBorder(Theme.plateEdge, lineWidth: 1))
-            .overlay(CornerBrackets().stroke(Theme.accent.opacity(0.75), lineWidth: 1.5))
-} else {
         content
             .padding(padding)
             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.plate))
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.plateEdge, lineWidth: 1))
-}
     }
 }
 
@@ -228,14 +159,7 @@ extension View {
 struct LED: View {
     var color: Color
     var body: some View {
-if Look.hud {
-        Circle().fill(color).frame(width: 6, height: 6)
-            .shadow(color: color, radius: 4)
-            .overlay(Circle().stroke(color.opacity(0.45), lineWidth: 1).frame(width: 14, height: 14))
-            .frame(width: 14, height: 14)
-} else {
         Circle().fill(color).frame(width: 8, height: 8)
-}
     }
 }
 
@@ -243,21 +167,12 @@ struct Chip: View {
     var text: String
     var accent = false
     var body: some View {
-if Look.hud {
-        Text(text.uppercased())
-            .font(Theme.mono(10, .semibold)).tracking(0.8)
-            .foregroundStyle(accent ? Theme.accent : Theme.ink.opacity(0.85))
-            .padding(.horizontal, 7).padding(.vertical, 3)
-            .background(Rectangle().fill(Theme.accent.opacity(accent ? 0.15 : 0.04)))
-            .overlay(Rectangle().strokeBorder(Theme.accent.opacity(accent ? 0.8 : 0.3), lineWidth: 1))
-} else {
         Text(text)
             .font(Theme.ui(11, .semibold))
             .foregroundStyle(accent ? Theme.accentInk : Theme.ink)
             .padding(.horizontal, 8).padding(.vertical, 3)
             .background(Capsule().fill(accent ? Theme.accent : Theme.key))
             .overlay(Capsule().strokeBorder(accent ? Theme.accent : Theme.plateEdge, lineWidth: 1))
-}
     }
 }
 
@@ -273,18 +188,11 @@ struct KeyProgress: View {
             HStack(spacing: gap) {
                 ForEach(0..<segments, id: \.self) { i in
                     let on = Double(i) < value * Double(segments)
-if Look.hud {
-                    Rectangle()
-                        .fill(on ? Theme.accent : Theme.accent.opacity(0.1))
-                        .shadow(color: on ? Theme.accent.opacity(0.7) : .clear, radius: 3)
-                        .frame(width: w)
-} else {
                     RoundedRectangle(cornerRadius: 3, style: .continuous)
                         .fill(on ? Theme.accent : Theme.key)
                         .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous)
                             .strokeBorder(Theme.plateEdge, lineWidth: on ? 0 : 1))
                         .frame(width: w)
-}
                 }
             }
         }
@@ -298,22 +206,12 @@ struct InsetField: View {
     @Binding var text: String
 
     var body: some View {
-        if Look.hud {
-            TextField(label, text: $text)
-                .textFieldStyle(.plain)
-                .font(Theme.mono(12))
-                .padding(.horizontal, 10).padding(.vertical, 7)
-                .background(Rectangle().fill(Theme.well))
-                .overlay(Rectangle().strokeBorder(Theme.plateEdge, lineWidth: 1))
-                .overlay(alignment: .leading) { Rectangle().fill(Theme.accent.opacity(0.7)).frame(width: 2) }
-        } else {
-            TextField(label, text: $text)
-                .textFieldStyle(.plain)
-                .font(Theme.ui(13))
-                .padding(.horizontal, 10).padding(.vertical, 7)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.well))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.plateEdge, lineWidth: 1))
-        }
+        TextField(label, text: $text)
+            .textFieldStyle(.plain)
+            .font(Theme.ui(13))
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.well))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.plateEdge, lineWidth: 1))
     }
 }
 

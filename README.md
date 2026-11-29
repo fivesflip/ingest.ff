@@ -56,7 +56,7 @@ Ingest --cc <project> <title> [--footage|--broll] [--nr=<n>] [--proxies|--render
 Ingest --new-project <name> <parent folder>
 Ingest --mirror <source> <backup>
 Ingest --analyze <folder> …
-Ingest --snapshot <file.png> [cc] [broll|swap|dup] [hud] [dark]
+Ingest --snapshot <file.png> [cc] [broll|swap|dup] [dark]
 ```
 
 ## License

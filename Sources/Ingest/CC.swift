@@ -1567,12 +1567,11 @@ struct CCOverall: View {
         .padding(14)
         .background(panelShape.fill(ready ? Self.go : Theme.plate))
         .overlay(panelShape.strokeBorder(ready ? Self.go : Theme.plateEdge, lineWidth: 1))
-        .overlay { if Look.hud { CornerBrackets().stroke((ready ? Self.go : Theme.accent).opacity(0.75), lineWidth: 1.5) } }
         .animation(.easeInOut(duration: 0.3), value: ready)
     }
 
     private var panelShape: AnyInsettableShape {
-        Look.hud ? AnyInsettableShape(Rectangle()) : AnyInsettableShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        AnyInsettableShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     /// Done = all cells on, while copying up to the progress. The next card's field gets a white outline.
@@ -1586,12 +1585,11 @@ struct CCOverall: View {
                     default: return false
                     }
                 }()
-                let shape = RoundedRectangle(cornerRadius: Look.hud ? 0 : 2.5, style: .continuous)
+                let shape = RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                 let fill: Color = ready ? (on ? .white : .white.opacity(0.15)) : (on ? Theme.accent : Theme.key)
                 shape.fill(fill)
                     .overlay(shape.strokeBorder(ready ? Color.white.opacity(s.next ? 0.9 : 0.3) : Theme.plateEdge,
                                                 lineWidth: on ? 0 : (ready && s.next ? 1.5 : 1)))
-                    .shadow(color: on && Look.hud && !ready ? Theme.accent.opacity(0.7) : .clear, radius: 3)
             }
         }
     }
@@ -1624,7 +1622,7 @@ struct CCOverall: View {
     }
 }
 
-/// Type-erased shape so glass (rounded) and HUD (square) share the same fill.
+/// Type-erased insettable shape for the overall panel.
 struct AnyInsettableShape: InsettableShape {
     private let _path: @Sendable (CGRect) -> Path
     private let _inset: @Sendable (CGFloat) -> AnyInsettableShape
