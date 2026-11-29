@@ -1348,9 +1348,11 @@ struct CCView: View {
                     }
                     .disabled(c.armed || c.busy)
                 }
-                GridRow {
-                    label("PRESET")
-                    presetMenu
+                if c.mode == .interview {   // Footage/B-Roll only use the preset's camera names, no slots
+                    GridRow {
+                        label("PRESET")
+                        presetMenu
+                    }
                 }
                 GridRow {
                     label("TITLE")
