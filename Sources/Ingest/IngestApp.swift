@@ -27,6 +27,11 @@ struct IngestApp: App {
             catch { print("error: \(error.localizedDescription)") }
             exit(0)
         }
+        // `Ingest --card-info <volume>` – which camera the CC page would show for a card.
+        if let i = args.firstIndex(of: "--card-info"), i + 1 < args.count {
+            print(CCPlan.quickCamera(URL(fileURLWithPath: args[i + 1])))
+            exit(0)
+        }
         if let i = args.firstIndex(of: "--cc") {
             CCPlan.cli(Array(args[(i + 1)...]))
             exit(0)

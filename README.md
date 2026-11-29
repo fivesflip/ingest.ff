@@ -52,7 +52,7 @@ To install somewhere else, put the folder path in a local `.install-dir` file (i
 
 ## Updates
 
-From 0.7 on the app checks GitHub Releases for a newer version (on launch and once a day; switch off in Settings → Updates). *Update to …* in the header downloads the release zip, verifies it is ingest.ff, replaces the app and relaunches. This is the app's only network access (`api.github.com` and the release download).
+From 0.7 on the app checks GitHub Releases for a newer version (once at launch, asking whether to install; switch off in Settings → Updates). *Update to …* in the header downloads the release zip, verifies it is ingest.ff, replaces the app and relaunches. This is the app's only network access (`api.github.com` and the release download).
 
 Publishing a release: `./release.sh 0.8 "What's new"` (sets the version, builds, zips, tags and creates the GitHub release).
 

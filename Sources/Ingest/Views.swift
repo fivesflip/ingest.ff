@@ -73,7 +73,7 @@ struct ContentView: View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             LED(color: ledColor).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
             Text("ingest").font(Theme.ui(22, .bold))
-            Text("v" + Updater.current).font(Theme.mono(10)).foregroundStyle(Theme.muted)
+            Text(Updater.current == "dev" ? "dev" : "v" + Updater.current).font(Theme.mono(10)).foregroundStyle(Theme.muted)
             UpdatePill()
             Spacer()
             HStack(spacing: 6) {

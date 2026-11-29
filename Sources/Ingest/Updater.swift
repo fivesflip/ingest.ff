@@ -17,7 +17,6 @@ final class Updater: ObservableObject {
     @Published private(set) var latest: String?     // e.g. "0.7.0"
     @Published private(set) var notes = ""
     private var assetURL: URL?
-    private var timer: Timer?
 
     /// Version of the running app ("0.6"); "dev" when run outside an app bundle.
     static var current: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev" }
@@ -27,17 +26,25 @@ final class Updater: ObservableObject {
 
     private init() {}
 
-    /// Checks on launch (at most every 6 h) and then once a day, unless turned off in Settings.
+    /// Checks once at launch (unless turned off in Settings) and asks then – never while the app is running.
     func start() {
         guard canUpdate else { return }
         if CommandLine.arguments.contains("--update-now") { checkAndInstall(); return }
         let auto = UserDefaults.standard.object(forKey: Self.autoKey) as? Bool ?? true
         guard auto else { return }
-        let last = UserDefaults.standard.double(forKey: Self.lastCheckKey)
-        if Date().timeIntervalSince1970 - last > 6 * 3600 { check() }
-        timer = Timer.scheduledTimer(withTimeInterval: 24 * 3600, repeats: true) { _ in
-            Task { @MainActor in Updater.shared.check() }
-        }
+        check(askWhenFound: true)
+    }
+
+    /// Launch prompt: install now (and relaunch) or later.
+    private func ask() {
+        guard let v = latest else { return }
+        let a = NSAlert()
+        a.messageText = "ingest.ff \(v) is available"
+        a.informativeText = (notes.isEmpty ? "" : notes + "\n\n") + "You have \(Self.current). The app restarts after installing."
+        a.addButton(withTitle: "Install and Restart")
+        a.addButton(withTitle: "Later")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertFirstButtonReturn { install() }
     }
 
     /// `--update-now`: check and install without asking (used for testing the update path).
@@ -49,7 +56,7 @@ final class Updater: ObservableObject {
         }
     }
 
-    func check() {
+    func check(askWhenFound: Bool = false) {
         guard state != .checking, state != .downloading, state != .installing else { return }
         state = .checking
         Task {
@@ -67,6 +74,7 @@ final class Updater: ObservableObject {
                 notes = r.body ?? ""
                 assetURL = r.assets.first { $0.name.lowercased().hasSuffix(".zip") }.flatMap { URL(string: $0.browser_download_url) }
                 state = Self.isNewer(version, than: Self.current) && assetURL != nil ? .available : .upToDate
+                if askWhenFound, state == .available { ask() }
             } catch {
                 state = .failed("Couldn't check for updates (\(error.localizedDescription)).")
             }

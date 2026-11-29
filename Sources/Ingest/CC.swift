@@ -427,6 +427,27 @@ enum CCPlan {
         return ProxyRender.target(for: dst, in: base.appendingPathComponent(proxyFolder))
     }
 
+    /// Which camera is this card? Looks at a few clips only (fast), matched against the active preset.
+    static func quickCamera(_ vol: URL) -> String {
+        if CardScanner.isAudioCard(vol) {
+            let audioCams = CCKind.allCases.filter(\.audio)
+            return (audioCams.first { $0.score(model: vol.lastPathComponent, ext: "") == 2 } ?? audioCams.first)?.name ?? "Audio"
+        }
+        var files = Array(CardScanner.scan(vol).filter { !$0.url.pathExtension.lowercased().hasPrefix("x") }.prefix(6))
+        guard !files.isEmpty else { return "empty" }
+        let det = CameraDetector(card: vol)
+        for i in files.indices {
+            det.detect(&files[i])
+            if files[i].url.pathExtension.lowercased() == "mxf", files[i].camera.isEmpty || files[i].camera == "Sony" { files[i].camera = "FX6" }
+            if let r = files[i].camera.range(of: "^FX\\d+(?=V)", options: .regularExpression) { files[i].camera = String(files[i].camera[r]) }
+        }
+        if let k = Dictionary(grouping: files.compactMap { camera($0) }, by: { $0 }).max(by: { $0.value.count < $1.value.count })?.key {
+            return k.name
+        }
+        let names = files.map(\.camera).filter { !$0.isEmpty }
+        return Dictionary(grouping: names, by: { $0 }).max { $0.value.count < $1.value.count }?.key ?? "unknown camera"
+    }
+
     // MARK: New project
 
     /// Folder used as template for new projects (copied as a whole). Unset → built-in folder structure.
@@ -661,7 +682,13 @@ final class CCState: ObservableObject {
     }
 
     /// A card that is currently mounted.
-    struct Connected: Identifiable { let path: String; let name: String; let audio: Bool; var id: String { path } }
+    struct Connected: Identifiable {
+        let path: String; let name: String; let audio: Bool
+        var used: Int64 = 0; var total: Int64 = 0
+        var camera = ""            // detected in the background, e.g. "FX3", "Zoom"
+        var id: String { path }
+        var fill: Double { total > 0 ? Double(used) / Double(total) : 0 }
+    }
 
     /// Project overview: what has already been copied, per number.
     struct OverviewEntry: Identifiable { let place: String; let name: String; let files: Int; let bytes: Int64; var id: String { place + "/" + name } }
@@ -739,7 +766,7 @@ final class CCState: ObservableObject {
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.pollVolumes() }
         }
-        connected = cardVolumes().map(Self.describe)
+        setConnected(cardVolumes())
         refreshOverview()
     }
 
@@ -897,7 +924,32 @@ final class CCState: ObservableObject {
     }
 
     private static func describe(_ u: URL) -> Connected {
-        Connected(path: u.path, name: u.lastPathComponent, audio: CardScanner.isAudioCard(u))
+        let v = try? u.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey])
+        let total = Int64(v?.volumeTotalCapacity ?? 0), free = Int64(v?.volumeAvailableCapacity ?? 0)
+        return Connected(path: u.path, name: u.lastPathComponent, audio: CardScanner.isAudioCard(u),
+                         used: max(0, total - free), total: total)
+    }
+
+    /// Updates the card list, keeps cameras already detected and detects new ones in the background.
+    private func setConnected(_ vols: [URL]) {
+        let old = Dictionary(uniqueKeysWithValues: connected.map { ($0.path, $0.camera) })
+        connected = vols.map { u in var c = Self.describe(u); c.camera = old[u.path] ?? ""; return c }
+        for c in connected where c.camera.isEmpty { detectCamera(URL(fileURLWithPath: c.path)) }
+    }
+
+    private var detecting: Set<String> = []
+
+    private func detectCamera(_ vol: URL) {
+        guard !detecting.contains(vol.path) else { return }
+        detecting.insert(vol.path)
+        Task.detached(priority: .utility) { [weak self] in
+            let name = CCPlan.quickCamera(vol)
+            await MainActor.run {
+                guard let self else { return }
+                self.detecting.remove(vol.path)
+                if let i = self.connected.firstIndex(where: { $0.path == vol.path }) { self.connected[i].camera = name }
+            }
+        }
     }
 
     private func pollVolumes() {
@@ -908,7 +960,7 @@ final class CCState: ObservableObject {
     private func volumesChanged(gone: String? = nil) {
         // A volume that is (being) unmounted can still be listed for a moment – leave it out explicitly.
         let vols = cardVolumes().filter { $0.path != gone && FileManager.default.fileExists(atPath: $0.path) }
-        connected = vols.map(Self.describe)
+        setConnected(vols)
         let mounted = Set(vols.map(\.path))
         seen.formIntersection(mounted)
         for j in active where !mounted.contains(j.volumePath) {
@@ -1167,8 +1219,8 @@ final class CCState: ObservableObject {
         s.mode = .interview
         s.title = "Interview Max"
         s.project = mockProject()
-        s.connected = [Connected(path: "/Volumes/F6_SD", name: "F6_SD", audio: true),
-                       Connected(path: "/Volumes/Untitled", name: "Untitled", audio: false)]
+        s.connected = [Connected(path: "/Volumes/F6_SD", name: "F6_SD", audio: true, used: 21_000_000_000, total: 64_000_000_000, camera: "Zoom"),
+                       Connected(path: "/Volumes/Untitled", name: "Untitled", audio: false, used: 212_000_000_000, total: 512_000_000_000, camera: "FX3")]
         s.overview = mockOverview
         s.jobs = [
             Job(volume: "F6_SD", volumePath: "/Volumes/F6_SD", kind: CCPresets.standard.cams[2], camera: "Zoom", dest: "03_Audio/01_Interview/Interview_Max_Zoom",
@@ -1187,7 +1239,7 @@ final class CCState: ObservableObject {
         s.jobs[1].note = "9 files copied and verified"
         s.connected = []
         if CommandLine.arguments.contains("dup") {
-            s.connected = [Connected(path: "/Volumes/FX6_B", name: "FX6_B", audio: false)]
+            s.connected = [Connected(path: "/Volumes/FX6_B", name: "FX6_B", audio: false, used: 96_000_000_000, total: 320_000_000_000, camera: "FX6")]
             s.jobs.append(Job(volume: "FX6_B", volumePath: "/Volumes/FX6_B", kind: CCPresets.standard.cams[1], camera: "FX6", dest: "02_Footage/01_Footage/Interview_Max_Cam",
                               count: 12, bytes: 96_000_000_000, phase: .waiting, dupCount: 7, dupWhere: "02_Footage/02_B-Roll/02_FX6_Stadium"))
         }
@@ -1201,8 +1253,8 @@ final class CCState: ObservableObject {
         s.proxyMode = .card
         s.project = mockProject()
         s.overview = mockOverview
-        s.connected = [Connected(path: "/Volumes/FX6_A", name: "FX6_A", audio: false),
-                       Connected(path: "/Volumes/128GB", name: "128GB", audio: false)]
+        s.connected = [Connected(path: "/Volumes/FX6_A", name: "FX6_A", audio: false, used: 120_000_000_000, total: 320_000_000_000, camera: "FX6"),
+                       Connected(path: "/Volumes/128GB", name: "128GB", audio: false, used: 9_800_000_000, total: 128_000_000_000, camera: "Fuji")]
         s.jobs = [
             Job(volume: "Untitled", volumePath: "", camera: "FX3", dest: "02_Footage/02_B-Roll/03_FX3_Stadium",
                 count: 212, bytes: 61_000_000_000, phase: .done, number: 3, note: "212 files copied and verified"),
@@ -1427,12 +1479,29 @@ struct CCView: View {
                 Text("No card connected").font(Theme.ui(12)).foregroundStyle(Theme.muted)
             }
             ForEach(c.connected) { card in
-                HStack(spacing: 6) {
-                    Image(systemName: card.audio ? "waveform" : "sdcard.fill").font(.system(size: 10, weight: .semibold))
-                    Text(card.name).font(Theme.ui(12, .semibold))
-                    Text(c.status(of: card)).font(Theme.mono(10)).foregroundStyle(Theme.muted)
+                HStack(spacing: 8) {
+                    Image(systemName: card.audio ? "waveform" : "sdcard.fill").font(.system(size: 11, weight: .semibold))
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(card.name).font(Theme.ui(12, .semibold))
+                            Text(card.camera.isEmpty ? "…" : card.camera).font(Theme.ui(11, .semibold)).foregroundStyle(Theme.muted)
+                            Text(c.status(of: card)).font(Theme.mono(10)).foregroundStyle(Theme.muted)
+                        }
+                        if card.total > 0 {
+                            HStack(spacing: 6) {
+                                GeometryReader { g in
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(Theme.plateEdge)
+                                        Capsule().fill(Theme.accent).frame(width: max(2, g.size.width * card.fill))
+                                    }
+                                }
+                                .frame(width: 60, height: 4)
+                                Text("\(fmtBytes(card.used)) of \(fmtBytes(card.total))").font(Theme.mono(9)).foregroundStyle(Theme.muted)
+                            }
+                        }
+                    }
                 }
-                .padding(.horizontal, 10).padding(.vertical, 5)
+                .padding(.horizontal, 12).padding(.vertical, 6)
                 .background(Capsule().fill(Theme.key))
                 .overlay(Capsule().strokeBorder(Theme.plateEdge, lineWidth: 1))
             }
