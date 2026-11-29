@@ -52,6 +52,7 @@ struct GeneralSettings: View {
             LabeledContent("ffmpeg") {
                 Text(ProxyRender.ffmpeg ?? "not found – brew install ffmpeg").foregroundStyle(.secondary)
             }
+            UpdateSettings()
         }
         .formStyle(.grouped)
         .padding(.vertical, 8)

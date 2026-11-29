@@ -139,12 +139,44 @@ enum CCPlan {
             }
     }
 
+    /// Subfolders, cached for a few seconds: the UI asks for them on every redraw, and on a NAS
+    /// listing a folder can take long enough to freeze the window. `invalidateCache()` before decisions.
     static func subdirs(_ parent: URL) -> [URL] {
+        let key = parent.standardizedFileURL.path
+        cacheLock.lock()
+        if let hit = dirCache[key] {
+            let fresh = Date().timeIntervalSince(hit.at) < 5
+            // On the main thread never wait for a slow disk: hand out the old listing and refresh in the background.
+            if fresh || Thread.isMainThread {
+                let refresh = !fresh && !refreshing.contains(key)
+                if refresh { refreshing.insert(key) }
+                cacheLock.unlock()
+                if refresh {
+                    DispatchQueue.global(qos: .utility).async {
+                        let d = listDirs(parent)
+                        cacheLock.lock(); dirCache[key] = (Date(), d); refreshing.remove(key); cacheLock.unlock()
+                    }
+                }
+                return hit.dirs
+            }
+        }
+        cacheLock.unlock()
+        let dirs = listDirs(parent)
+        cacheLock.lock(); dirCache[key] = (Date(), dirs); cacheLock.unlock()
+        return dirs
+    }
+
+    private static func listDirs(_ parent: URL) -> [URL] {
         ((try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: [.isDirectoryKey],
                                                         options: [.skipsHiddenFiles])) ?? [])
             .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
+
+    nonisolated(unsafe) private static var dirCache: [String: (at: Date, dirs: [URL])] = [:]
+    nonisolated(unsafe) private static var refreshing: Set<String> = []
+    private static let cacheLock = NSLock()
+    static func invalidateCache() { cacheLock.lock(); dirCache = [:]; cacheLock.unlock() }
 
     /// First subfolder whose name contains `keyword` – otherwise `fallback` (created when copying).
     static func sub(_ parent: URL, _ keyword: String, fallback: String) -> URL {
@@ -1025,6 +1057,7 @@ final class CCState: ObservableObject {
     /// Nothing is ever dropped as "duplicate" here: with Anti-duplicate on, the user decides; with it off, it is copied.
     private func claim(_ id: UUID, scan s: CCPlan.CardScan, project: URL) -> URL? {
         guard let i = index(id) else { return nil }
+        CCPlan.invalidateCache()   // decide on fresh folder listings
         jobs[i].camera = s.camera
         jobs[i].count = s.files.count + s.proxies.count
         jobs[i].bytes = s.bytes

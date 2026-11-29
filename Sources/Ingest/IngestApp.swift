@@ -39,6 +39,7 @@ struct IngestApp: App {
         _compact = StateObject(wrappedValue: CompactState())
         _mirror = StateObject(wrappedValue: MirrorState())
         _cc = StateObject(wrappedValue: CCState())
+        DispatchQueue.main.async { Updater.shared.start() }
     }
 
     var body: some Scene {
