@@ -64,7 +64,19 @@ enum CardScanner {
     private static let stdDir = try! NSRegularExpression(
         pattern: "^(DCIM|PRIVATE|M4ROOT|CLIP|DJI_\\d{3}|XDROOT|Clip|\\d{3}[A-Z0-9_]{5}|AVCHD|BDMV|STREAM)$")
 
-    static func isCard(_ vol: URL) -> Bool { isVideoCard(vol) || isAudioCard(vol) }
+    /// Cached per mounted volume (path + volume UUID): the CC page asks every 2 s, and the audio-card check
+    /// walks folders – on a big external drive that is real disk work.
+    static func isCard(_ vol: URL) -> Bool {
+        let uuid = (try? vol.resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString ?? ""
+        let key = vol.path + "#" + uuid
+        cardLock.lock(); let hit = cardCache[key]; cardLock.unlock()
+        if let hit { return hit }
+        let r = isVideoCard(vol) || isAudioCard(vol)
+        cardLock.lock(); cardCache[key] = r; cardLock.unlock()
+        return r
+    }
+    nonisolated(unsafe) private static var cardCache: [String: Bool] = [:]
+    private static let cardLock = NSLock()
 
     static func isVideoCard(_ vol: URL) -> Bool {
         // M4ROOT directly in the root folder: FX3 with CFexpress Type A. XDROOT: FX6/FX9 (XAVC in MXF)
@@ -323,25 +335,78 @@ final class CancelFlag: @unchecked Sendable {
 }
 
 enum Copier {
-    /// Copies in 8 MB blocks via a .part file, so a half-written file never sits under the real name.
+    static let chunk = 16 << 20
+
+    /// Copies via a .part file, so a half-written file never sits under the real name.
+    /// Reading and writing overlap (one thread reads the next 16 MB block while the other writes),
+    /// the page cache is bypassed and memory stays flat – important for big clips and NAS targets.
     static func copy(_ src: URL, to dst: URL, flag: CancelFlag, progress: (Int64) -> Void) throws {
         let fm = FileManager.default
         let tmp = dst.deletingLastPathComponent().appendingPathComponent(".\(dst.lastPathComponent).part")
         try? fm.removeItem(at: tmp)
-        fm.createFile(atPath: tmp.path, contents: nil)
-        do {
-            let r = try FileHandle(forReadingFrom: src)
-            let w = try FileHandle(forWritingTo: tmp)
-            defer { try? r.close(); try? w.close() }
-            while let d = try r.read(upToCount: 8 << 20), !d.isEmpty {
-                if flag.cancelled { throw CancellationError() }
-                try w.write(contentsOf: d)
-                progress(Int64(d.count))
+        let rfd = open(src.path, O_RDONLY)
+        guard rfd >= 0 else { throw CocoaError(.fileReadNoPermission) }
+        defer { close(rfd) }
+        let wfd = open(tmp.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        guard wfd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+        _ = fcntl(rfd, F_NOCACHE, 1)
+        _ = fcntl(wfd, F_NOCACHE, 1)
+        _ = fcntl(rfd, F_RDAHEAD, 1)
+
+        // Two buffers: reader fills one while the writer drains the other.
+        let bufs = [UnsafeMutableRawPointer.allocate(byteCount: chunk, alignment: 4096),
+                    UnsafeMutableRawPointer.allocate(byteCount: chunk, alignment: 4096)]
+        defer { bufs.forEach { $0.deallocate() } }
+        let free = DispatchSemaphore(value: 2), filled = DispatchSemaphore(value: 0)
+        // Shared between the two threads; the semaphores order every access.
+        let lengths = UnsafeMutablePointer<Int>.allocate(capacity: 3)   // [0], [1] = block sizes, [2] = read error
+        lengths.initialize(repeating: 0, count: 3)
+        defer { lengths.deallocate() }
+        let stop = CancelFlag()
+        let reader = Thread {
+            var i = 0
+            while true {
+                free.wait()
+                if flag.cancelled || stop.cancelled { lengths[i] = 0; filled.signal(); return }
+                let n = read(rfd, bufs[i], chunk)
+                if n < 0 { lengths[2] = 1 }
+                lengths[i] = max(0, n)
+                filled.signal()
+                if n <= 0 { return }
+                i ^= 1
             }
-        } catch {
-            try? fm.removeItem(at: tmp)
-            throw error
         }
+        reader.qualityOfService = .userInitiated
+        reader.start()
+
+        var failure: Error?
+        var i = 0
+        while true {
+            filled.wait()
+            let n = lengths[i]
+            if n == 0 { break }
+            if failure == nil {
+                var off = 0
+                while off < n {
+                    let w = write(wfd, bufs[i] + off, n - off)
+                    if w <= 0 { failure = CocoaError(.fileWriteUnknown); break }
+                    off += w
+                }
+                if failure == nil { progress(Int64(n)) }
+            }
+            free.signal()
+            i ^= 1
+            if failure != nil || flag.cancelled { break }
+        }
+        // stop the reader (it may be waiting for a free buffer) and wait until it is gone
+        stop.cancelled = true
+        free.signal(); free.signal()
+        while !reader.isFinished { usleep(1000) }
+        let readError = lengths[2] != 0
+        let closed = close(wfd)
+        if flag.cancelled { try? fm.removeItem(at: tmp); throw CancellationError() }
+        if let failure { try? fm.removeItem(at: tmp); throw failure }
+        if readError || closed != 0 { try? fm.removeItem(at: tmp); throw CocoaError(readError ? .fileReadUnknown : .fileWriteUnknown) }
         if let m = (try? fm.attributesOfItem(atPath: src.path))?[.modificationDate] {
             try? fm.setAttributes([.modificationDate: m], ofItemAtPath: tmp.path)
         }

@@ -97,8 +97,15 @@ final class AppState: ObservableObject {
             card = nil; groups = []; phase = .idle
         }
         if card == nil, !CCState.armedNow, let c = cards.first { loadCard(c) }
-        if reindex { refreshIndex(volumes: others) }
+        // Re-scan the library only when the set of drives (not cards) changes, and never while CC is copying.
+        let drives = Set(others.map(\.path))
+        if reindex, drives != indexedDrives, !CCState.armedNow {
+            indexedDrives = drives
+            refreshIndex(volumes: others)
+        }
     }
+
+    private var indexedDrives: Set<String>?   // nil = not scanned since launch
 
     // MARK: Library
 
@@ -106,7 +113,7 @@ final class AppState: ObservableObject {
         if indexing { reindexPending = true; return }
         indexing = true
         let roots = homeRoots + volumes
-        Task.detached(priority: .utility) { [weak self] in
+        Task.detached(priority: .background) { [weak self] in
             for root in roots {
                 await MainActor.run { self?.indexStatus = "Checking: \(root.path.hasPrefix("/Volumes/") ? root.lastPathComponent : "Mac/" + root.lastPathComponent) …" }
                 let idx = LibraryIndex.scan(root)
