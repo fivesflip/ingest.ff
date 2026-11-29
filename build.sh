@@ -14,7 +14,7 @@ sed -e "s#<string>ingest</string>#<string>$NAME</string>#g" Info.plist > "$APP/C
 cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 codesign --force --sign - "$APP" >/dev/null
 
-if [ "$1" = "--install" ] || [ -f .install-dir ]; then
+if [ -z "$NO_INSTALL" ] && { [ "$1" = "--install" ] || [ -f .install-dir ]; }; then
     DEST="$HOME/Applications"
     [ -f .install-dir ] && DEST="$(cat .install-dir)"
     mkdir -p "$DEST"

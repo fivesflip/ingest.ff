@@ -8,7 +8,7 @@ VERSION="$1"; NOTES="${2:-}"
 [ -z "$VERSION" ] && { echo "usage: ./release.sh <version> [notes]"; exit 1; }
 [ -n "$(git status --porcelain)" ] && { echo "Commit your changes first."; exit 1; }
 /usr/bin/sed -i '' "s#<key>CFBundleShortVersionString</key><string>[^<]*</string>#<key>CFBundleShortVersionString</key><string>$VERSION</string>#" Info.plist
-./build.sh >/dev/null
+NO_INSTALL=1 ./build.sh >/dev/null
 ZIP="build/ingest.ff-$VERSION.zip"
 rm -f "$ZIP"
 ditto -c -k --sequesterRsrc --keepParent build/ingest.ff.app "$ZIP"
