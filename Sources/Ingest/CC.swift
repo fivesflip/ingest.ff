@@ -410,9 +410,7 @@ enum CCPlan {
     static func splitInterview(_ s: CardScan) -> (main: [MediaFile], rest: [MediaFile]) {
         guard !s.files.isEmpty else { return ([], []) }
         if s.audio {
-            func take(_ f: MediaFile) -> String {
-                f.url.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "_Tr(L_R|\\d+|[A-Z]?)$", with: "", options: [.regularExpression, .caseInsensitive])
-            }
+            let take = takeName
             let takes = Dictionary(grouping: s.files, by: take)
             guard let big = takes.max(by: { $0.value.reduce(0) { $0 + $1.size } < $1.value.reduce(0) { $0 + $1.size } })?.key else { return (s.files, []) }
             return (s.files.filter { take($0) == big }, s.files.filter { take($0) != big })
@@ -420,6 +418,46 @@ enum CCPlan {
         let clips = s.files.filter { videoExt.contains($0.url.pathExtension.lowercased()) }
         guard let big = clips.max(by: { $0.size < $1.size }) else { return (s.files, []) }
         return ([big], s.files.filter { $0.url != big.url })
+    }
+
+    /// Audio take of a file: "ZOOM0001_TrL_R.WAV" / "ZOOM0001_Tr1.WAV" → "ZOOM0001".
+    static func takeName(_ f: MediaFile) -> String {
+        f.url.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "_Tr(L_R|\\d+|[A-Z]?)$", with: "", options: [.regularExpression, .caseInsensitive])
+    }
+
+    /// Several interviews: what can be assigned on its own – a clip, or an audio take (stereo mix + mono tracks).
+    struct Unit: Identifiable, Hashable {
+        let id: String; let files: [MediaFile]; let size: Int64; let date: Date
+        static func == (a: Unit, b: Unit) -> Bool { a.id == b.id }
+        func hash(into h: inout Hasher) { h.combine(id) }
+    }
+
+    /// Units of a card in recording order.
+    static func units(_ s: CardScan) -> [Unit] {
+        Dictionary(grouping: s.files) { s.audio ? takeName($0) : $0.url.lastPathComponent }
+            .map { k, fs in Unit(id: k, files: fs.sorted { $0.url.path < $1.url.path }, size: fs.reduce(0) { $0 + $1.size },
+                                 date: fs.map(\.date).min() ?? .distantPast) }
+            .sorted { ($0.date, $0.id) < ($1.date, $1.id) }
+    }
+
+    /// Suggestion: the `n` biggest units are the interviews, in recording order (first recorded → first name).
+    /// Value = index of the person; missing = B-roll.
+    static func defaultPick(_ us: [Unit], people n: Int) -> [String: Int] {
+        let big = us.sorted { $0.size > $1.size }.prefix(n).sorted { ($0.date, $0.id) < ($1.date, $1.id) }
+        return Dictionary(uniqueKeysWithValues: big.enumerated().map { ($1.id, $0) })
+    }
+
+    /// Several interviews: units picked for person i go to `bases[i]`, everything else to `restBase` (B-roll).
+    static func items(_ s: CardScan, bases: [URL], pick: [String: Int], restBase: URL?, project: URL) -> [Item] {
+        let us = units(s)
+        var out: [Item] = []
+        for (i, b) in bases.enumerated() {
+            let f = us.filter { pick[$0.id] == i }.flatMap(\.files)
+            if !f.isEmpty { out += items(subset(s, f), mode: .interview, base: b, project: project) }
+        }
+        let rest = us.filter { !(0..<bases.count).contains(pick[$0.id] ?? -1) }.flatMap(\.files)
+        if !rest.isEmpty, let restBase { out += items(subset(s, rest), mode: .broll, base: restBase, project: project) }
+        return out
     }
 
     /// A scan restricted to some files (for the B-roll part of an interview card).
@@ -567,12 +605,12 @@ enum CCPlan {
     }
 
     /// Clips of this card that already exist elsewhere in the project (02_Footage, 03_Audio) – except in the target folder.
-    static func duplicates(_ s: CardScan, project: URL, base: URL, also other: URL? = nil) -> [Duplicate] {
+    static func duplicates(_ s: CardScan, project: URL, base: URL, also other: URL? = nil, more: [URL] = []) -> [Duplicate] {
         let want = Dictionary(s.files.map { (dupKey($0.url.lastPathComponent, $0.size), $0) }, uniquingKeysWith: { a, _ in a })
         let fm = FileManager.default
         var found: [Duplicate] = []
         var seen: Set<String> = []
-        let bases = [base, other].compactMap { $0?.standardizedFileURL.path }.map { $0 + "/" }
+        let bases = ([base, other] + more.map { Optional($0) }).compactMap { $0?.standardizedFileURL.path }.map { $0 + "/" }
         for root in [footage(project), audio(project)] {
             guard let e = fm.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
                                         options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
@@ -724,6 +762,12 @@ final class CCState: ObservableObject {
         var proxyFailed = 0
         var proxyProgress = 0.0    // current clip
         var proxyPending: Int { proxyTotal - proxyDone - proxyFailed }
+        // Several interviews: the card waits until its clips are assigned to people.
+        var choosing = false
+        var units: [CCPlan.Unit] = []
+        var people: [String] = []
+        var pick: [String: Int] = [:]
+        var audio = false
     }
 
     /// A card that is currently mounted.
@@ -749,6 +793,8 @@ final class CCState: ObservableObject {
     /// Before copying, check whether clips already exist in another folder of the project.
     @Published var antiDuplicate: Bool { didSet { defaults.set(antiDuplicate, forKey: "cc.antidup") } }
     @Published var proxyMode: CCProxy { didSet { defaults.set(proxyMode.rawValue, forKey: "cc.proxyMode") } }
+    /// Interview: several people on one shoot day. Title = names, comma-separated; each card asks which clip belongs to whom.
+    @Published var multiInterview: Bool { didSet { defaults.set(multiInterview, forKey: "cc.multi") } }
     /// Footage/B-Roll: new folders get this existing number (they belong to that topic). nil = next free number.
     @Published var linkNumber: Int?
     /// Number of this run: the first card sets it, all others (Zoom included) get the same.
@@ -769,6 +815,7 @@ final class CCState: ObservableObject {
     private var seen: Set<String> = []
     private var flags: [UUID: CancelFlag] = [:]
     private var dupAnswers: [UUID: CheckedContinuation<DupChoice, Never>] = [:]
+    private var pickAnswers: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private var activity: NSObjectProtocol?
     /// Proxies render one after another in their own queue, independent of copying.
     private let renderQueue = DispatchQueue(label: "cc.proxies", qos: .utility)
@@ -789,6 +836,7 @@ final class CCState: ObservableObject {
         antiDuplicate = defaults.object(forKey: "cc.antidup") as? Bool ?? true
         // Default: take the camera's own proxies from the card.
         proxyMode = CCProxy(rawValue: defaults.string(forKey: "cc.proxyMode") ?? "") ?? .card
+        multiInterview = defaults.bool(forKey: "cc.multi")
         if mock { return }
         if projectURL == nil, let p = CCPlan.newestProject() { project = p.path }
         let args = CommandLine.arguments
@@ -796,6 +844,7 @@ final class CCState: ObservableObject {
             testRoot = args[i + 1]; project = args[i + 2]; title = args[i + 3]
             mode = args.contains("broll") ? .broll : args.contains("footage") ? .footage : .interview
             if args.contains("render") { proxyMode = .render }
+            multiInterview = args.contains("multi")
             DispatchQueue.main.async { self.armed = true }
         }
         let nc = NSWorkspace.shared.notificationCenter
@@ -823,6 +872,11 @@ final class CCState: ObservableObject {
             ? URL(fileURLWithPath: project) : nil
     }
     var cleanTitle: String { CCPlan.cleanTitle(title) }
+    var isMulti: Bool { mode == .interview && multiInterview }
+    /// Several interviews: "Max, Anna" → ["Max", "Anna"].
+    var people: [String] {
+        title.split(separator: ",").map { CCPlan.cleanTitle(String($0)) }.filter { !$0.isEmpty }
+    }
     var canArm: Bool { projectURL != nil && (mode.numbered || !cleanTitle.isEmpty) }
     var busy: Bool { jobs.contains { $0.phase == .reading || $0.phase == .waiting || $0.phase == .copying } }
     /// Proxies still rendering (across all cards).
@@ -935,6 +989,7 @@ final class CCState: ObservableObject {
     func cancel() {
         flags.values.forEach { $0.cancelled = true }
         for id in Array(dupAnswers.keys) { answerDuplicates(id, .skip) }
+        for id in Array(pickAnswers.keys) { answerPick(id, go: false) }
         renderFlag.cancelled = true
         renderFlag = CancelFlag()
     }
@@ -1041,14 +1096,23 @@ final class CCState: ObservableObject {
         let render = self.proxyMode == .render && ProxyRender.available
         let rflag = renderFlag
         let antiDup = antiDuplicate
+        let multi = isMulti
         Task.detached(priority: .userInitiated) { [weak self] in
             let scan = CCPlan.scan(vol, mode: mode, proxies: proxies)
             guard let self else { return }
+            // Several interviews: wait until the clips are assigned to people.
+            var pick: [String: Int]?
+            if multi, !scan.files.isEmpty {
+                guard let p = await self.askPick(id, scan) else { await self.skipCard(id, vol: vol, why: "skipped."); return }
+                pick = p
+            }
             // Pick the destination on the main actor so parallel cards never collide.
-            guard let (base, restBase) = await self.claim(id, scan: scan, project: proj) else { return }
-            var items = CCPlan.items(scan, mode: mode, base: base, restBase: restBase, project: proj)
+            guard let (bases, restBase) = await self.claim(id, scan: scan, project: proj, pick: pick) else { return }
+            let base = bases[0]
+            var items = pick.map { CCPlan.items(scan, bases: bases, pick: $0, restBase: restBase, project: proj) }
+                ?? CCPlan.items(scan, mode: mode, base: base, restBase: restBase, project: proj)
             if antiDup {
-                let dupes = CCPlan.duplicates(scan, project: proj, base: base, also: restBase)
+                let dupes = CCPlan.duplicates(scan, project: proj, base: base, also: restBase, more: Array(bases.dropFirst()))
                 if !dupes.isEmpty {
                     switch await self.askDuplicates(id, dupes, project: proj) {
                     case .all: break
@@ -1101,9 +1165,47 @@ final class CCState: ObservableObject {
         dupAnswers.removeValue(forKey: id)?.resume(returning: choice)
     }
 
-    private func skipCard(_ id: UUID, vol: URL) {
+    /// Several interviews: shows the card's clips with a suggestion and waits for "Copy" / "Skip card".
+    private func askPick(_ id: UUID, _ s: CCPlan.CardScan) async -> [String: Int]? {
+        guard let i = index(id) else { return nil }
+        let us = CCPlan.units(s)
+        let who = people.isEmpty ? [cleanTitle] : people
+        jobs[i].camera = s.camera
+        jobs[i].kind = CCPlan.slotKind(s)
+        jobs[i].count = s.files.count + s.proxies.count
+        jobs[i].bytes = s.bytes
+        jobs[i].audio = s.audio
+        jobs[i].units = us
+        jobs[i].people = who
+        jobs[i].pick = CCPlan.defaultPick(us, people: who.count)
+        jobs[i].choosing = true
+        jobs[i].phase = .waiting
+        notify("Which interview?", "\(jobs[i].volume): assign the clips to \(who.joined(separator: ", "))")
+        NSApp.activate(ignoringOtherApps: true)
+        // Test run: take the suggestion without asking.
+        if testRoot != nil, CommandLine.arguments.contains("autopick") {
+            jobs[i].choosing = false
+            return jobs[i].pick
+        }
+        let go = await withCheckedContinuation { pickAnswers[id] = $0 }
+        guard go, let j = index(id) else { return nil }
+        jobs[j].choosing = false
+        jobs[j].phase = .reading
+        return jobs[j].pick
+    }
+
+    func setPick(_ id: UUID, unit: String, to person: Int) {
         guard let i = index(id) else { return }
-        message = "\(jobs[i].volume) skipped – already in the project."
+        if person < 0 { jobs[i].pick[unit] = nil } else { jobs[i].pick[unit] = person }
+    }
+
+    func answerPick(_ id: UUID, go: Bool) {
+        pickAnswers.removeValue(forKey: id)?.resume(returning: go)
+    }
+
+    private func skipCard(_ id: UUID, vol: URL, why: String = "skipped – already in the project.") {
+        guard let i = index(id) else { return }
+        message = "\(jobs[i].volume) \(why)"
         jobs.remove(at: i)
         flags[id] = nil
         endActivityIfIdle()
@@ -1152,7 +1254,7 @@ final class CCState: ObservableObject {
 
     /// Picks slot/folder, or drops a card that holds no media.
     /// Nothing is ever dropped as "duplicate" here: with Anti-duplicate on, the user decides; with it off, it is copied.
-    private func claim(_ id: UUID, scan s: CCPlan.CardScan, project: URL) -> (URL, URL?)? {
+    private func claim(_ id: UUID, scan s: CCPlan.CardScan, project: URL, pick: [String: Int]? = nil) -> ([URL], URL?)? {
         guard let i = index(id) else { return nil }
         CCPlan.invalidateCache()   // decide on fresh folder listings
         jobs[i].camera = s.camera
@@ -1166,7 +1268,7 @@ final class CCState: ObservableObject {
             endActivityIfIdle()
             return nil
         }
-        let base: URL
+        var bases: [URL] = []
         var restBase: URL?
         let taken = Set(jobs.filter { $0.id != id }.flatMap { [$0.dest, $0.restDest] }.filter { !$0.isEmpty }
             .map { project.appendingPathComponent($0).path })
@@ -1174,12 +1276,21 @@ final class CCState: ObservableObject {
         case .interview:
             // Biggest file = the interview → <Title>_Cam / <Title>_Zoom. Everything else on the card is B-roll
             // with this run's number. Several cards of the same camera share the interview folder.
+            // Several interviews: one <Name>_Cam / <Name>_Zoom per person, unassigned clips are B-roll.
             let k = CCPlan.slotKind(s)
             jobs[i].kind = k
-            base = CCPlan.dest(k, project: project, title: cleanTitle)
-            let extra = CCPlan.splitInterview(s).rest
+            let extra: [MediaFile]
+            if let pick {
+                let who = jobs[i].people
+                bases = who.map { CCPlan.dest(k, project: project, title: $0) }
+                extra = CCPlan.units(s).filter { !(0..<who.count).contains(pick[$0.id] ?? -1) }.flatMap(\.files)
+            } else {
+                bases = [CCPlan.dest(k, project: project, title: cleanTitle)]
+                extra = CCPlan.splitInterview(s).rest
+            }
             if !extra.isEmpty {
-                let t = CCPlan.brollTarget(CCPlan.subset(s, extra), mode: .broll, project: project, title: cleanTitle,
+                let t = CCPlan.brollTarget(CCPlan.subset(s, extra), mode: .broll, project: project,
+                                           title: pick == nil ? cleanTitle : jobs[i].people.joined(separator: "_"),
                                            reserved: reservedNumbers, link: linkNumber ?? sessionNumber, taken: taken)
                 if sessionNumber == nil { sessionNumber = t.number }
                 jobs[i].number = t.number
@@ -1196,11 +1307,13 @@ final class CCState: ObservableObject {
             }
             if sessionNumber == nil { sessionNumber = t.number }
             jobs[i].number = t.number
-            base = t.dir
+            bases = [t.dir]
         }
-        jobs[i].dest = rel(base, project)
+        // Only folders that actually get clips are shown.
+        let used = pick.map { p in bases.indices.filter { b in p.values.contains(b) } } ?? Array(bases.indices)
+        jobs[i].dest = (used.isEmpty ? [] : used.map { rel(bases[$0], project) }).joined(separator: " + ")
         jobs[i].phase = .copying
-        return (base, restBase)
+        return (bases, restBase)
     }
 
     private func showProgress(_ id: UUID, _ done: Int64, _ total: Int64, _ start: Date) {
@@ -1299,6 +1412,22 @@ final class CCState: ObservableObject {
             s.connected = [Connected(path: "/Volumes/FX6_B", name: "FX6_B", audio: false, used: 96_000_000_000, total: 320_000_000_000, camera: "FX6")]
             s.jobs.append(Job(volume: "FX6_B", volumePath: "/Volumes/FX6_B", kind: CCPresets.standard.cams[1], camera: "FX6", dest: "02_Footage/01_Footage/Interview_Max_Cam",
                               count: 12, bytes: 96_000_000_000, phase: .waiting, dupCount: 7, dupWhere: "02_Footage/02_B-Roll/02_FX6_Stadium"))
+        }
+        if CommandLine.arguments.contains("multi") {
+            s.title = "Max, Anna"; s.multiInterview = true
+            s.connected = [Connected(path: "/Volumes/FX3_A", name: "FX3_A", audio: false, used: 140_000_000_000, total: 320_000_000_000, camera: "FX3")]
+            let day = Calendar.current.startOfDay(for: Date())
+            func clip(_ n: Int, _ min: Int, _ gb: Double) -> CCPlan.Unit {
+                let f = MediaFile(url: URL(fileURLWithPath: "/Volumes/FX3_A/C\(String(format: "%04d", n)).MP4"), size: Int64(gb * 1e9),
+                                  date: day.addingTimeInterval(Double(min) * 60), hint: "")
+                return CCPlan.Unit(id: f.url.lastPathComponent, files: [f], size: f.size, date: f.date)
+            }
+            var j = Job(volume: "FX3_A", volumePath: "/Volumes/FX3_A", kind: CCPresets.standard.cams[0], camera: "FX3", count: 6, bytes: 140_000_000_000, phase: .waiting)
+            j.units = [clip(1, 600, 2.1), clip(2, 612, 61), clip(3, 680, 1.4), clip(4, 702, 48), clip(5, 760, 3.3), clip(6, 765, 0.8)]
+            j.people = ["Max", "Anna"]
+            j.pick = CCPlan.defaultPick(j.units, people: 2)
+            j.choosing = true
+            s.jobs.append(j)
         }
         return s
     }
@@ -1413,8 +1542,19 @@ struct CCView: View {
                 }
                 GridRow {
                     label("TITLE")
-                    InsetField(label: c.mode == .interview ? "e.g. Interview Max" : "optional, e.g. Stadium", text: $c.title)
-                        .disabled(c.armed)
+                    HStack(spacing: 10) {
+                        InsetField(label: c.mode != .interview ? "optional, e.g. Stadium"
+                                   : c.multiInterview ? "names, comma-separated – e.g. Max, Anna" : "e.g. Interview Max",
+                                   text: $c.title)
+                        if c.mode == .interview {
+                            Button { c.multiInterview.toggle() } label: {
+                                Label("Several", systemImage: "person.2.fill")
+                            }
+                            .buttonStyle(KeyButtonStyle(kind: c.multiInterview ? .accent : .plain, compact: true))
+                            .help("Several interviews: enter the names comma-separated. Every card then asks which clip belongs to whom – the rest goes to B-roll.")
+                        }
+                    }
+                    .disabled(c.armed)
                 }
                 do {   // numbers: Footage/B-Roll folders, and the B-roll part of interview cards
                     GridRow {
@@ -1571,7 +1711,56 @@ struct CCView: View {
 
     // MARK: Duplicate decision (always visible, never inside the scroll view)
 
+    @ViewBuilder
     private func decision(_ j: CCState.Job) -> some View {
+        if j.choosing { pickPanel(j) } else { dupPanel(j) }
+    }
+
+    /// Several interviews: which clip (or Zoom take) belongs to whom.
+    private func pickPanel(_ j: CCState.Job) -> some View {
+        let rest = j.audio ? "SFX" : "B-Roll"
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "person.2.fill").font(.system(size: 16, weight: .bold))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(j.volume) · \(j.camera): which \(j.audio ? "take" : "clip") belongs to whom?")
+                        .font(Theme.ui(14, .semibold))
+                    Text("Suggested: the \(j.people.count) biggest in recording order. Everything else → \(rest).")
+                        .font(Theme.ui(12)).foregroundStyle(Theme.muted)
+                }
+            }
+            ScrollView {
+                VStack(spacing: 4) {
+                    ForEach(j.units) { u in
+                        let who = j.pick[u.id] ?? -1
+                        HStack(spacing: 10) {
+                            Text(u.id).font(Theme.mono(11, who >= 0 ? .semibold : .regular)).lineLimit(1).truncationMode(.middle)
+                            Spacer()
+                            Text(u.date.formatted(date: .omitted, time: .shortened)).font(Theme.mono(11)).foregroundStyle(Theme.muted)
+                            Text(fmtBytes(u.size)).font(Theme.mono(11)).foregroundStyle(Theme.muted).frame(width: 70, alignment: .trailing)
+                            Picker("", selection: Binding(get: { who }, set: { c.setPick(j.id, unit: u.id, to: $0) })) {
+                                ForEach(Array(j.people.enumerated()), id: \.offset) { i, n in Text(n).tag(i) }
+                                Divider()
+                                Text(rest).tag(-1)
+                            }
+                            .labelsHidden().frame(width: 170)
+                        }
+                    }
+                }
+            }
+            .frame(height: min(260, CGFloat(j.units.count) * 30))
+            HStack(spacing: 8) {
+                Button("Copy") { c.answerPick(j.id, go: true) }
+                    .buttonStyle(KeyButtonStyle(kind: .accent, compact: true))
+                Button("Skip card") { c.answerPick(j.id, go: false) }
+                    .buttonStyle(KeyButtonStyle(compact: true))
+                Spacer()
+            }
+        }
+        .plate(14)
+    }
+
+    private func dupPanel(_ j: CCState.Job) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 16, weight: .bold))
@@ -1686,7 +1875,7 @@ struct CCView: View {
     private func status(_ j: CCState.Job) -> String {
         switch j.phase {
         case .reading: return "reading …"
-        case .waiting: return "duplicates?"
+        case .waiting: return j.choosing ? "whose clips?" : "duplicates?"
         case .copying: return "\(j.count) files · \(fmtBytes(j.bytes))"
         case .done: return "done · \(fmtBytes(j.bytes))"
         case .failed: return "incomplete"
@@ -1757,6 +1946,7 @@ struct CCView: View {
     private var hint: String {
         if c.projectURL == nil { return "Choose a project folder." }
         if c.mode == .interview && c.cleanTitle.isEmpty { return "Enter a title – folder names are built from it." }
+        if c.isMulti && c.people.count < 2 { return "Several interviews: enter the names comma-separated, e.g. Max, Anna." }
         if c.allDone { return "Done. Reset for the next shoot." }
         if !c.waiting.isEmpty { return "A card is waiting for your decision." }
         if c.busy { return "Don't pull cards while copying. More cards can go in in parallel." }
@@ -1849,6 +2039,7 @@ struct CCOverall: View {
     private var title: String {
         if c.allDone { return "Done" }
         if c.swapReady { return "Next card in" }
+        if c.jobs.contains(where: { $0.phase == .waiting && $0.choosing }) { return "Assign the clips – please decide" }
         if c.jobs.contains(where: { $0.phase == .waiting }) { return "Possible duplicates – please decide" }
         let copying = c.active.filter { $0.phase == .copying }
         if !copying.isEmpty {
