@@ -767,7 +767,7 @@ final class CCState: ObservableObject {
         var pick: [String: Int] = [:]
         var audio = false
         var dirs: [String] = []                 // absolute target folders (several interviews)
-        var numbers: [String: Int] = [:]        // several interviews: B-roll number per project path
+        var numbers: [UUID: Int] = [:]          // several interviews: B-roll number per interview (target id)
     }
 
     /// A card that is currently mounted.
@@ -816,8 +816,8 @@ final class CCState: ObservableObject {
     @Published var targets: [Target] {
         didSet { if let d = try? JSONEncoder().encode(targets) { defaults.set(d, forKey: "cc.targets") } }
     }
-    /// Several interviews: B-roll number of this run, per project.
-    private var sessionNumbers: [String: Int] = [:]
+    /// Several interviews: B-roll number of this run, per interview (target id).
+    private var sessionNumbers: [UUID: Int] = [:]
     /// Footage/B-Roll: new folders get this existing number (they belong to that topic). nil = next free number.
     @Published var linkNumber: Int?
     /// Number of this run: the first card sets it, all others (Zoom included) get the same.
@@ -940,6 +940,10 @@ final class CCState: ObservableObject {
 
     func destText(_ k: CCKind) -> String {
         if let d = slot(k)?.dest, !d.isEmpty { return d }
+        if isMulti {
+            return targets.map { "\($0.name.isEmpty ? "?" : $0.name)/…/\($0.clean.isEmpty ? "Title" : $0.clean)_\(k.audio ? k.suffix : "Cam")" }
+                .joined(separator: " + ")
+        }
         guard let p = projectURL else { return "–" }
         return rel(CCPlan.dest(k, project: p, title: cleanTitle.isEmpty ? "Title" : cleanTitle), p)
     }
@@ -1112,6 +1116,7 @@ final class CCState: ObservableObject {
         for j in active where !mounted.contains(j.volumePath) {
             flags[j.id]?.cancelled = true
             answerDuplicates(j.id, .skip)
+            answerPick(j.id, go: false)
             message = "\(j.volume) was removed while copying."
         }
         check()
@@ -1392,11 +1397,14 @@ final class CCState: ObservableObject {
             }
             let br = us.filter { pick[$0.id] == t * 2 + 1 }.flatMap(\.files)
             if !br.isEmpty {
-                let reserved = Set(jobs.compactMap { $0.numbers[proj.path] })
+                // Numbers taken in this run in the same project – also by other interviews there.
+                let sameProject = Set(jobs[i].targets.filter { $0.project == tg.project }.map(\.id))
+                let reserved = Set(sessionNumbers.filter { sameProject.contains($0.key) }.map(\.value))
+                    .union(jobs.flatMap { $0.numbers.filter { sameProject.contains($0.key) }.map(\.value) })
                 let r = CCPlan.brollTarget(CCPlan.subset(s, br), mode: .broll, project: proj, title: tg.clean,
-                                           reserved: reserved, link: sessionNumbers[proj.path], taken: taken)
-                if sessionNumbers[proj.path] == nil { sessionNumbers[proj.path] = r.number }
-                jobs[i].numbers[proj.path] = r.number
+                                           reserved: reserved, link: sessionNumbers[tg.id], taken: taken)
+                if sessionNumbers[tg.id] == nil { sessionNumbers[tg.id] = r.number }
+                jobs[i].numbers[tg.id] = r.number
                 parts.append(CCPlan.Part(files: br, base: r.dir, mode: .broll, project: proj))
                 shown.append(tg.name + "/" + rel(r.dir, proj))
             }
@@ -1440,7 +1448,8 @@ final class CCState: ObservableObject {
         if allDone {
             armed = false
             message = "All cards are in."
-            notify("Done", "\(cleanTitle): " + CCKind.allCases.map(\.name).joined(separator: ", ") + " copied.")
+            let what = isMulti ? targets.map(\.clean).joined(separator: ", ") : cleanTitle
+            notify("Done", "\(what): " + CCKind.allCases.map(\.name).joined(separator: ", ") + " copied.")
         } else {
             let next = mode == .interview ? missingKind.map { " – next: \($0.label)" } ?? "" : ""
             notify("\(name) done", "\(jobs[i].note)\(next)")
@@ -2087,7 +2096,7 @@ struct CCView: View {
     }
 
     private var hint: String {
-        if c.projectURL == nil { return "Choose a project folder." }
+        if !c.isMulti && c.projectURL == nil { return "Choose a project folder." }
         if c.mode == .interview && !c.isMulti && c.cleanTitle.isEmpty { return "Enter a title – folder names are built from it." }
         if c.isMulti && !c.multiReady { return "Several interviews: choose a project and a title for every interview." }
         if c.allDone { return "Done. Reset for the next shoot." }
